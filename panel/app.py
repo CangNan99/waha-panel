@@ -108,6 +108,7 @@ try:
     from .marketing_automation import DEFAULT_MARKETING_PROMPT, MarketingAutomationError, MarketingAutomationService
     from .marketing_delivery_service import MarketingDeliveryService
     from .chat_page import chat_management_page
+    from .country_codes import country_name_for_chat_id, customer_note
     from .glm_service import GLMError, GLMService, GeneratedImageStore
     from .product_image_service import ProductImageService
     from .product_catalog_service import ProductCatalogError, ProductCatalogService
@@ -163,6 +164,7 @@ except ImportError:  # Supports the existing `python app.py` container entrypoin
     from marketing_automation import DEFAULT_MARKETING_PROMPT, MarketingAutomationError, MarketingAutomationService
     from marketing_delivery_service import MarketingDeliveryService
     from chat_page import chat_management_page
+    from country_codes import country_name_for_chat_id, customer_note
     from glm_service import GLMError, GLMService, GeneratedImageStore
     from product_image_service import ProductImageService
     from product_catalog_service import ProductCatalogError, ProductCatalogService
@@ -857,6 +859,8 @@ def init_db(path, seed_business=True):
         _add_column_if_missing(connection, "chat_takeovers", "auto_resume_at INTEGER")
         glm_migration = Path(__file__).with_name("migrations") / "007_glm_multimodal.sql"
         connection.executescript(glm_migration.read_text(encoding="utf-8"))
+        session_delete_migration = Path(__file__).with_name("migrations") / "025_session_delete_tombstones.sql"
+        connection.executescript(session_delete_migration.read_text(encoding="utf-8"))
         admin_migration_path = Path(__file__).with_name("migrations") / "005_admin_users.sql"
         connection.executescript(admin_migration_path.read_text(encoding="utf-8"))
         apply_admin_migration(connection)
@@ -1186,7 +1190,7 @@ class PanelState:
         self.product_match = ProductMatchService()
         self._admin_db_auth = as_bool(os.environ.get("PANEL_ADMIN_DB_AUTH", "0"))
         self._update_service = UpdateService(
-            current_panel=os.environ.get("PANEL_VERSION", "1.0.28"),
+            current_panel=os.environ.get("PANEL_VERSION", "1.0.29"),
             current_waha=os.environ.get("WAHA_IMAGE_TAG", "latest-2026.9.1"),
         )
         self.sleep_fn = sleep_fn or time.sleep
@@ -1249,7 +1253,10 @@ class PanelState:
             for name in list(self.reply_policy.sessions):
                 self.reply_policy.observe(name, False, observed_at)
             return False
+        tombstones = self._session_delete_tombstones()
         for name in set(states) | set(self.reply_policy.sessions):
+            if name in tombstones:
+                continue
             self.ensure_managed_session(name)
             self.reply_policy.observe(name, classify_session_state(states.get(name)), observed_at)
         return True
@@ -1631,6 +1638,44 @@ class PanelState:
              "created_at": row[2], "updated_at": row[3], "is_active": bool(row[4])}
             for row in rows
         ]
+
+    def _session_delete_tombstones(self):
+        connection = sqlite3.connect(self.database_path)
+        try:
+            rows = connection.execute(
+                "SELECT session_name FROM session_delete_tombstones"
+            ).fetchall()
+        finally:
+            connection.close()
+        return {row[0] for row in rows}
+
+    def _upsert_session_delete_tombstone(self, session_name, connection=None):
+        name = normalize_session_name(session_name)
+        own_connection = connection is None
+        if own_connection:
+            connection = sqlite3.connect(self.database_path)
+        try:
+            connection.execute(
+                "INSERT INTO session_delete_tombstones(session_name, deleted_at) VALUES (?, ?) "
+                "ON CONFLICT(session_name) DO UPDATE SET deleted_at=excluded.deleted_at",
+                (name, int(time.time())),
+            )
+            if own_connection:
+                connection.commit()
+        finally:
+            if own_connection:
+                connection.close()
+
+    def _clear_session_delete_tombstone(self, session_name):
+        name = normalize_session_name(session_name)
+        connection = sqlite3.connect(self.database_path)
+        try:
+            connection.execute(
+                "DELETE FROM session_delete_tombstones WHERE session_name = ?", (name,)
+            )
+            connection.commit()
+        finally:
+            connection.close()
 
     def _load_commerce_config(self, config):
         connection = sqlite3.connect(self.database_path)
@@ -3695,6 +3740,64 @@ class PanelState:
                 )
         return labels
 
+    @staticmethod
+    def _safe_customer_name(value, chat_id=None):
+        candidate = str(value or "").replace("\x00", "").strip()[:120]
+        digits = "".join(re.findall(r"\d", candidate))
+        chat_digits = "".join(re.findall(r"\d", str(chat_id or "")))
+        if chat_digits and digits == chat_digits:
+            return ""
+        if len(digits) >= 7 and len(digits) * 2 >= len(candidate):
+            return ""
+        return candidate
+
+    def _waha_customer_name(self, session_name, chat_id):
+        try:
+            raw_items = self.client.get_chats(session_name, 100, 0)
+        except (AttributeError, WahaApiError, TypeError, ValueError, OSError):
+            return ""
+        for raw in raw_items if isinstance(raw_items, list) else []:
+            if not isinstance(raw, dict):
+                continue
+            raw_id = raw.get("id") or raw.get("chatId")
+            if isinstance(raw_id, dict):
+                raw_id = raw_id.get("_serialized") or raw_id.get("id")
+            if str(raw_id or "") != str(chat_id):
+                continue
+            for key in ("name", "title", "pushName", "notifyName"):
+                candidate = self._safe_customer_name(raw.get(key), chat_id)
+                if candidate:
+                    return candidate
+            break
+        return ""
+
+    def _auto_note_for_incoming(self, session_name, chat_id, message, metadata):
+        if self.chat is None or not str(chat_id or "").strip():
+            return None
+        if self.chat._note_for_id(session_name, str(chat_id))["note"]:
+            return None
+        message = message if isinstance(message, dict) else {}
+        metadata = metadata if isinstance(metadata, dict) else {}
+        data = metadata.get("_data") if isinstance(metadata.get("_data"), dict) else metadata
+        name = ""
+        for source in (message, data):
+            for key in ("notifyName", "pushName", "name", "title"):
+                candidate = self._safe_customer_name(source.get(key), chat_id)
+                if candidate:
+                    name = candidate
+                    break
+            if name:
+                break
+        if not name:
+            name = self._waha_customer_name(session_name, str(chat_id))
+        if not name:
+            prefix = str(chat_id).split("@", 1)[0]
+            digits = "".join(re.findall(r"\d", prefix))
+            name = digits[-4:] if len(digits) > 4 else digits
+        note = customer_note(country_name_for_chat_id(str(chat_id)), name)
+        self.chat.save_auto_note(session_name, str(chat_id), note)
+        return None
+
     def _reply_delays(self, _reply, is_hot, session_name=DEFAULT_SESSION_NAME):
         scale = normalize_reply_delay_scale(
             self._settings(session_name).get("auto_reply_delay_scale", DEFAULT_REPLY_DELAY_SCALE)
@@ -3818,6 +3921,15 @@ class PanelState:
         self._publish_chat_event(
             session_name, event_name, message, chat_id, message_id, from_me, is_media, message_type
         )
+        if (
+            isinstance(raw, dict)
+            and event_name in {"message", "message.any"}
+            and not from_me
+            and not is_group
+            and not is_status
+            and chat_id
+        ):
+            self._auto_note_for_incoming(session_name, chat_id, message, metadata)
         if not event_name.startswith("message"):
             if event_name == "session.status":
                 stamp = message_timestamp(event.get("timestamp"), self.clock())
@@ -4092,21 +4204,43 @@ class PanelState:
             },
         }
 
-    def sessions_payload(self, remote_sessions=None, observed_at=None):
+    def sessions_payload(self, remote_sessions=None, observed_at=None, cleanup_tombstones=True):
         observed_at = self.clock() if observed_at is None else observed_at
         remote = extract_sessions(remote_sessions) if remote_sessions is not None else extract_sessions(self.client.get_sessions())
         self._sync_reply_connections(remote, observed_at)
         managed = self.managed_session_rows()
         names = [item["session_name"] for item in managed]
+        remote_names = set()
+        for item in remote:
+            try:
+                remote_names.add(normalize_session_name(item.get("name")))
+            except ValueError:
+                continue
+        tombstones = self._session_delete_tombstones()
+        missing_tombstones = tombstones - remote_names if cleanup_tombstones else set()
+        if missing_tombstones:
+            connection = sqlite3.connect(self.database_path)
+            try:
+                connection.executemany(
+                    "DELETE FROM session_delete_tombstones WHERE session_name = ?",
+                    [(name,) for name in missing_tombstones],
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            tombstones -= missing_tombstones
         for item in remote:
             raw_name = item.get("name")
             try:
                 name = normalize_session_name(raw_name)
             except ValueError:
                 continue
+            if name in tombstones:
+                continue
             if name not in names:
                 self.ensure_managed_session(name)
                 names.append(name)
+        names = [name for name in names if name not in tombstones]
         if not names:
             self.ensure_managed_session(DEFAULT_SESSION_NAME)
             names = [DEFAULT_SESSION_NAME]
@@ -4135,12 +4269,18 @@ class PanelState:
             errors.append(f"WAHA 版本接口失败（HTTP {error.status or '网络'}）：{redact_error(error, self.api_key)}")
 
         remote_sessions = []
+        remote_sessions_available = False
         sessions_observed_at = self.clock()
         try:
             remote_sessions = extract_sessions(self.client.get_sessions())
+            remote_sessions_available = True
         except WahaApiError as error:
             errors.append(f"会话状态读取失败（HTTP {error.status or '网络'}）：{redact_error(error, self.api_key)}")
-        sessions = self.sessions_payload(remote_sessions, sessions_observed_at)
+        sessions = self.sessions_payload(
+            remote_sessions,
+            sessions_observed_at,
+            cleanup_tombstones=remote_sessions_available,
+        )
         try:
             selected = normalize_session_name(selected_session or DEFAULT_SESSION_NAME)
         except ValueError:
@@ -4191,6 +4331,7 @@ class PanelState:
             raise ValueError("该技术会话已经存在")
         config = self._session_config()
         self._create_client_session(name, config, bool(start))
+        self._clear_session_delete_tombstone(name)
         self.ensure_managed_session(name, display_name)
         self.log("INFO", "session.create", "已创建会话", name)
         return self.session_detail(name)
@@ -4269,6 +4410,7 @@ class PanelState:
             ):
                 connection.execute(f"DELETE FROM {table} WHERE session_name = ?", (name,))
             connection.execute("DELETE FROM managed_sessions WHERE session_name = ?", (name,))
+            self._upsert_session_delete_tombstone(name, connection)
             connection.commit()
         finally:
             connection.close()

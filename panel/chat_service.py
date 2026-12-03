@@ -635,6 +635,36 @@ class ChatService:
             connection.close()
         return {"session": name, "chat_ref": chat_ref, "note": value, "updated_at": now}
 
+    def save_auto_note(self, session, chat_id, note):
+        """Insert an automatic note only when the chat has no existing note."""
+        name = _session_name(session)
+        value = _limited_text(note, 1000)
+        if not value:
+            current = self._note_for_id(name, chat_id)
+            return {"session": name, "chat_id": str(chat_id), **current}
+        key = self._chat_key(name, chat_id)
+        now = int(self.clock())
+        connection = sqlite3.connect(self.database_path)
+        try:
+            connection.execute(
+                "INSERT OR IGNORE INTO chat_notes(session_name, chat_key_hmac, note, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (name, key, value, now),
+            )
+            connection.commit()
+            row = connection.execute(
+                "SELECT note, updated_at FROM chat_notes WHERE session_name = ? AND chat_key_hmac = ?",
+                (name, key),
+            ).fetchone()
+        finally:
+            connection.close()
+        return {
+            "session": name,
+            "chat_id": str(chat_id),
+            "note": row[0] if row else "",
+            "updated_at": row[1] if row else None,
+        }
+
     def is_human_takeover(self, session, chat_id):
         return self._takeover_state_by_id(session, chat_id)["state"] == "HUMAN_TAKEOVER"
 
