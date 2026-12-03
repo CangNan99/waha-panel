@@ -1190,7 +1190,7 @@ class PanelState:
         self.product_match = ProductMatchService()
         self._admin_db_auth = as_bool(os.environ.get("PANEL_ADMIN_DB_AUTH", "0"))
         self._update_service = UpdateService(
-            current_panel=os.environ.get("PANEL_VERSION", "1.0.29"),
+            current_panel=os.environ.get("PANEL_VERSION", "1.0.30"),
             current_waha=os.environ.get("WAHA_IMAGE_TAG", "latest-2026.9.1"),
         )
         self.sleep_fn = sleep_fn or time.sleep
@@ -3902,6 +3902,8 @@ class PanelState:
         chat_id = str(
             (message.get("to") if from_me else message.get("from"))
             or message.get("chatId") or message.get("from") or message.get("to") or ""
+            or (metadata.get("to") if from_me else metadata.get("from"))
+            or metadata.get("chatId") or metadata.get("from") or metadata.get("to") or ""
         )
         raw_message_id = message.get("id") or message.get("messageId") or metadata.get("id") or ""
         if isinstance(raw_message_id, dict):

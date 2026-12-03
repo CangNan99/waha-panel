@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -82,6 +83,27 @@ class AutoNoteSessionDeleteTests(unittest.TestCase):
         self.assertEqual(
             self.state.chat._note_for_id("default", chat_id)["note"],
             "中国8000",
+        )
+
+    def test_webhook_uses_contact_id_from_waha_metadata(self):
+        chat_id = "8613800138000@c.us"
+        body = {
+            "event": "message.any",
+            "session": "default",
+            "payload": {
+                "id": "false_message-metadata-id",
+                "fromMe": False,
+                "body": "新客户消息",
+                "_data": {
+                    "from": chat_id,
+                    "notifyName": "客户 B",
+                },
+            },
+        }
+        self.state.handle_webhook(json.dumps(body).encode("utf-8"))
+        self.assertEqual(
+            self.state.chat._note_for_id("default", chat_id)["note"],
+            "中国客户 B",
         )
 
     def test_deleted_session_stays_hidden_until_remote_disappears(self):
