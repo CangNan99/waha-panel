@@ -95,7 +95,7 @@ def controller_source(view):
     else:
         resume = "if(!document.body.dataset.dirty)loadSettings().catch(()=>{});loadKnowledge().catch(()=>{});"
         pause = ""
-        dispose = "csrfToken='';$('aiKey').value='';$('iptvKey').value='';"
+        dispose = "csrfToken='';$('aiKey').value='';"
     # The adapter gives canonical code a root-scoped document and bounded resources.
     return (
         "import {createLegacyView} from '/assets/ui/lifetime.js';\n"

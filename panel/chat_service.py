@@ -48,6 +48,7 @@ IMAGE_TYPES = {
 }
 MEDIA_LABELS = {"image": "图片", "video": "视频", "audio": "音频", "file": "文件"}
 CONTEXT_FIELD_LIMIT = 512
+RETIRED_SYSTEM_LABEL = "IPTV测试过"
 MARKETING_OPT_OUT_RE = re.compile(
     r"退订|取消订阅|不再联系|停止(?:营销|联系)|不要(?:再)?(?:发|联系)|别再发|别发了|"
     r"unsubscribe|stop(?:\s+messaging)?|do\s+not\s+contact|don't\s+contact|remove\s+me|no\s+more\s+messages",
@@ -750,8 +751,9 @@ class ChatService:
                     label_connection = sqlite3.connect(self.database_path)
                     labels = [str(item[0]) for item in label_connection.execute(
                         "SELECT label FROM customer_labels WHERE session_name=? AND chat_key_hmac=? "
-                        "UNION ALL SELECT label FROM customer_system_labels WHERE session_name=? AND chat_key_hmac=?",
-                        (name, chat_key, name, chat_key),
+                        "UNION ALL SELECT label FROM customer_system_labels "
+                        "WHERE session_name=? AND chat_key_hmac=? AND label<>?",
+                        (name, chat_key, name, chat_key, RETIRED_SYSTEM_LABEL),
                     ).fetchall()]
                 except sqlite3.Error:
                     labels = []
@@ -787,8 +789,8 @@ class ChatService:
         try:
             rows = connection.execute(
                 "SELECT label FROM customer_labels WHERE session_name=? AND chat_key_hmac=? "
-                "UNION ALL SELECT label FROM customer_system_labels WHERE session_name=? AND chat_key_hmac=?",
-                (name, key, name, key),
+                "UNION ALL SELECT label FROM customer_system_labels WHERE session_name=? AND chat_key_hmac=? AND label<>?",
+                (name, key, name, key, RETIRED_SYSTEM_LABEL),
             ).fetchall()
         finally:
             connection.close()
@@ -1041,9 +1043,9 @@ class ChatService:
                 })
             system_label_rows = connection.execute(
                 "SELECT id,chat_key_hmac,label FROM customer_system_labels "
-                f"WHERE session_name=? AND chat_key_hmac IN ({placeholders}) "
+                f"WHERE session_name=? AND chat_key_hmac IN ({placeholders}) AND label<>? "
                 "ORDER BY updated_at, id",
-                [name, *values],
+                [name, *values, RETIRED_SYSTEM_LABEL],
             ).fetchall()
             for label_id, chat_key, label in system_label_rows:
                 chat_id = by_key.get(chat_key)
@@ -1248,7 +1250,7 @@ class ChatService:
         """Accept UUIDs and legacy stable automation keys safely.
 
         Browser initiated sends still require UUIDs. Follow-up tasks created by
-        older releases used stable names such as ``iptv-manual-follow-up:...``;
+        older releases used stable names for some automated follow-ups;
         those keys are already protected by the automated-send ledger and must
         remain reusable after an upgrade.
         """
@@ -1587,7 +1589,11 @@ class ChatService:
         connection = sqlite3.connect(self.database_path)
         try:
             rows = connection.execute("SELECT source,label FROM customer_labels WHERE session_name=? AND chat_key_hmac=? ORDER BY id", (name, key)).fetchall()
-            system_rows = connection.execute("SELECT label FROM customer_system_labels WHERE session_name=? AND chat_key_hmac=? ORDER BY updated_at,id", (name, key)).fetchall()
+            system_rows = connection.execute(
+                "SELECT label FROM customer_system_labels "
+                "WHERE session_name=? AND chat_key_hmac=? AND label<>? ORDER BY updated_at,id",
+                (name, key, RETIRED_SYSTEM_LABEL),
+            ).fetchall()
         finally: connection.close()
         result = {"manual": [], "ai": [], "system": []}
         for source, label in rows: result["manual" if source == "MANUAL" else "ai"].append(label)
@@ -1606,8 +1612,8 @@ class ChatService:
             ).fetchall()
             system_rows = connection.execute(
                 "SELECT id,label FROM customer_system_labels "
-                "WHERE session_name=? AND chat_key_hmac=? ORDER BY updated_at,id",
-                (name, key),
+                "WHERE session_name=? AND chat_key_hmac=? AND label<>? ORDER BY updated_at,id",
+                (name, key, RETIRED_SYSTEM_LABEL),
             ).fetchall()
         finally:
             connection.close()

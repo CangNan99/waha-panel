@@ -5,12 +5,9 @@ import vm from 'node:vm';
 
 const source = await readFile(new URL('../panel/chat_page.py', import.meta.url), 'utf8');
 
-test('chat page exposes the five manual IPTV card durations', () => {
-  assert.match(source, /id="manualIptvSubscription"/);
-  for (const label of ['测试', '1个月', '3个月', '6个月', '12个月']) {
-    assert.match(source, new RegExp(label));
-  }
-  assert.match(source, /iptv\/manual-card/);
+test('chat composer has no card provisioning controls', () => {
+  assert.doesNotMatch(source, /manualIptv|生成并发送|iptv\/manual-card/);
+  assert.match(source, /id="sendButton"/);
 });
 
 test('loading more chats survives a refresh at the current loaded window', async () => {

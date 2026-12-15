@@ -54,7 +54,6 @@ pwsh -File .\install.ps1
 - 多 WhatsApp 会话统一管理
 - AI 自动回复、摘要和标签
 - Administrator product image library with strict product-tag matching and direct AI sending
-- IPTV 测试账号自动开通、加密保存与重复领取保护（[配置说明](docs/iptv-trials.md)）
 - 聊天列表、消息收发和人工接管
 - 打开聊天时定位最新消息，新消息到达时自动跟随
 - 图片、文字等消息发送
