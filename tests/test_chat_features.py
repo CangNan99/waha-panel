@@ -510,7 +510,7 @@ class ChatPageRegressionTests(unittest.TestCase):
         self.assertIn("messageScrollGeneration", page)
         self.assertIn("const scrollGeneration=messageScrollGeneration", page)
         self.assertIn("const scrollChanged=scrollGeneration!==messageScrollGeneration", page)
-        self.assertIn("else if(open&&!scrollChanged)scrollToBottom()", page)
+        self.assertIn("else if(!scrollChanged&&isConversationVisible()&&(open||(wasAtBottom&&messageFollowLatest)))scrollToBottom()", page)
         self.assertNotRegex(page, r"area\.scrollTop=Math\.min\(previousScrollTop")
 
     def test_message_rendering_skips_empty_non_media_rows(self):
@@ -524,8 +524,9 @@ class ChatPageRegressionTests(unittest.TestCase):
         self.assertIn("function isMessageNearBottom(area)", page)
         self.assertIn("function showLatestMessageNotice(visible)", page)
         self.assertIn("loadMessages({background:Boolean(cached),open:true})", page)
-        self.assertIn("if(newerMessage&&!wasAtBottom&&!older)showLatestMessageNotice(true)", page)
-        self.assertIn("if(open&&!scrollChanged)scrollToBottom()", page)
+        self.assertIn("const newerMessage=!older", page)
+        self.assertIn("!item.from_me&&!knownRefs.has(item.message_ref)", page)
+        self.assertIn("if(newIncoming&&!wasAtBottom)showLatestMessageNotice(true)", page)
 
     def test_chat_engagement_state_and_accessibility_guards(self):
         page = chat_management_page("default")

@@ -288,7 +288,7 @@ test('chat message refresh reuses keyed rows and preserves active scrolling', ()
   assert.match(chatSource, /messageScrollGeneration/);
   assert.match(chatSource, /const scrollGeneration=messageScrollGeneration/);
   assert.match(chatSource, /const scrollChanged=scrollGeneration!==messageScrollGeneration/);
-  assert.match(chatSource, /else if\(open&&!scrollChanged\)scrollToBottom\(\)/);
+  assert.match(chatSource, /!scrollChanged&&isConversationVisible\(\)&&\(open\|\|\(wasAtBottom&&messageFollowLatest\)\)\)scrollToBottom\(\)/);
   assert.doesNotMatch(chatSource, /area\.scrollTop=Math\.min\(previousScrollTop/);
 });
 

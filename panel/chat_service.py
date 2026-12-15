@@ -10,6 +10,7 @@ import uuid
 import warnings
 import unicodedata
 from collections import OrderedDict, defaultdict, deque
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -36,6 +37,10 @@ AVATAR_TTL_SECONDS = 24 * 60 * 60
 AVATAR_NEGATIVE_TTL_SECONDS = 30
 CHAT_REF_TTL = 24 * 60 * 60
 MESSAGE_REF_TTL = 60 * 60
+INCOMING_SYNC_INTERVAL = 15
+INCOMING_SYNC_LOOKBACK = 8
+INCOMING_SYNC_PAGE_SIZE = 100
+INCOMING_SYNC_MAX_PAGES = 4
 IMAGE_TYPES = {
     "JPEG": ("image/jpeg", {".jpg", ".jpeg"}),
     "PNG": ("image/png", {".png"}),
@@ -123,9 +128,12 @@ class ChatEventBroker:
 
     def wait(self, session, after=0, timeout=25):
         name = _session_name(session)
-        after_id = max(0, int(after or 0))
+        after_id = int(after or 0)
         wait_seconds = max(0.0, min(float(timeout or 0), 25.0))
         with self._condition:
+            latest = self._sequences[name]
+            if after_id < 0 or after_id > latest:
+                return latest, []
             available = [item for item in self._events[name] if item["event_id"] > after_id]
             if not available and wait_seconds:
                 self._condition.wait(wait_seconds)
@@ -147,9 +155,68 @@ def _value_id(value):
     return str(value or "")
 
 
+def waha_chat_id(value):
+    """Normalize a WAHA contact or chat JID, including structured WEBJS IDs."""
+    if isinstance(value, dict):
+        if value.get("_serialized"):
+            value = value["_serialized"]
+        elif value.get("user") and value.get("server"):
+            value = f"{value['user']}@{value['server']}"
+        else:
+            value = value.get("id")
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    local, sep, server = value.partition("@")
+    if server in {"c.us", "s.whatsapp.net", "lid"}:
+        return local.split(":", 1)[0] + sep + ("c.us" if server == "s.whatsapp.net" else server)
+    return value
+
+
+def waha_message_info(message):
+    if not isinstance(message, dict):
+        return {}
+    metadata = message.get("_data")
+    info = metadata.get("Info") if isinstance(metadata, dict) else None
+    return info if isinstance(info, dict) else {}
+
+
+def waha_message_chats(message, from_me=False):
+    metadata = message.get("_data")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    info = waha_message_info(message)
+    direction = "to" if from_me else "from"
+    engine_chat = waha_chat_id(info.get("Chat"))
+    chat_id = next((chat for chat in (
+        engine_chat if engine_chat.endswith(("@g.us", "@broadcast", "@newsletter")) else "",
+        waha_chat_id(message.get(direction)),
+        waha_chat_id(metadata.get(direction)),
+        waha_chat_id(message.get("chatId")),
+        waha_chat_id(metadata.get("chatId")),
+        engine_chat,
+    ) if chat), "")
+    alternate = waha_chat_id(info.get("RecipientAlt" if from_me else "SenderAlt"))
+    if {chat_id.rpartition("@")[2], alternate.rpartition("@")[2]} != {"c.us", "lid"}:
+        alternate = ""
+    return chat_id, alternate
+
+
+def _message_chat_id(message_id):
+    direction, _, rest = message_id.partition("_")
+    jid, sep, value = rest.partition("_")
+    return waha_chat_id(jid) if direction in {"true", "false"} and sep and value and "@" in jid else ""
+
+
 def _limited_text(value, limit):
     text = str(value or "").replace("\x00", "").strip()
     return text[:limit]
+
+
+def _nonnegative_int(value, fallback=0):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return fallback
 
 
 def _avatar_url(value):
@@ -183,6 +250,10 @@ class ChatService:
         self._avatar_lock = threading.RLock()
         self._avatar_cache = OrderedDict()
         self._avatar_slots = threading.BoundedSemaphore(4)
+        self._incoming_sync_lock = threading.Lock()
+        self._incoming_sync_active = set()
+        self._incoming_sync_next = {}
+        self._incoming_sync_window = {}
 
     def _takeover_resume_delay_seconds(self, session):
         values = {}
@@ -313,6 +384,201 @@ class ChatService:
 
     def _chat_key(self, session, chat_id):
         return chat_key_hmac(self.hmac_secret, _session_name(session), str(chat_id))
+
+    def _incoming_message_key(self, session, chat_id, message_id):
+        message_id = str(message_id)
+        return self._chat_key(session, f"message\x00{_message_chat_id(message_id) or chat_id}\x00{message_id}")
+
+    def _incoming_row(self, session, chat_id, message_id, timestamp, alternate=""):
+        # WAHA can return the same serialized message ID through both the
+        # phone-number chat and its linked-ID chat.
+        message_id = str(message_id)
+        source = _message_chat_id(message_id)
+        if source and source != chat_id and {source.rpartition("@")[2], chat_id.rpartition("@")[2]} == {"c.us", "lid"}:
+            chat_id, alternate = source, chat_id
+        return (
+            session,
+            self._chat_key(session, chat_id),
+            self._chat_key(session, alternate) if alternate and alternate != chat_id else None,
+            self._incoming_message_key(session, chat_id, message_id),
+            _nonnegative_int(timestamp, int(self.clock())),
+        )
+
+    @staticmethod
+    def _insert_incoming(connection, rows):
+        inserted = connection.executemany(
+            "INSERT INTO chat_incoming_messages "
+            "(session_name,chat_key_hmac,alternate_chat_key_hmac,message_key_hmac,message_timestamp) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(session_name,message_key_hmac) DO NOTHING",
+            rows,
+        ).rowcount
+        # A message read through a linked ID keeps its read flag when WAHA
+        # later supplies the phone-number alias.
+        aliases = [(alternate, session, key, alternate) for session, _, alternate, key, _ in rows if alternate]
+        if aliases:
+            connection.executemany(
+                "UPDATE chat_incoming_messages SET alternate_chat_key_hmac=? "
+                "WHERE session_name=? AND message_key_hmac=? AND alternate_chat_key_hmac IS NULL AND chat_key_hmac<>?",
+                aliases,
+            )
+        return inserted
+
+    def record_incoming(self, session, chat_id, message_id, timestamp=None, alternate=""):
+        """Persist a single inbound message for unread tracking."""
+        if not chat_id or not message_id:
+            return False
+        row = self._incoming_row(_session_name(session), chat_id, message_id, timestamp, alternate)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            inserted = self._insert_incoming(connection, [row])
+        return bool(inserted)
+
+    def _sync_incoming(self, session):
+        """Recover recent messages when a WAHA callback has been missed."""
+        fetch = getattr(self.client, "get_recent_incoming", None)
+        if not callable(fetch):
+            return
+        now = int(self.clock())
+        with self._incoming_sync_lock:
+            if session in self._incoming_sync_active or now < self._incoming_sync_next.get(session, 0):
+                return
+            self._incoming_sync_active.add(session)
+            self._incoming_sync_next[session] = now + INCOMING_SYNC_INTERVAL
+        try:
+            with closing(sqlite3.connect(self.database_path)) as connection:
+                row = connection.execute(
+                    "SELECT synced_through FROM chat_incoming_sync WHERE session_name=?", (session,),
+                ).fetchone()
+                if row is None:
+                    with connection:
+                        connection.execute(
+                            "INSERT OR IGNORE INTO chat_incoming_sync (session_name,synced_through) VALUES (?,?)",
+                            (session, now),
+                        )
+                    return
+            previous = min(row[0], now)
+            since = max(0, previous - INCOMING_SYNC_LOOKBACK)
+            until = min(now, previous + self._incoming_sync_window.get(session, now - previous))
+            rows = []
+            complete = False
+            for offset in range(0, INCOMING_SYNC_PAGE_SIZE * INCOMING_SYNC_MAX_PAGES, INCOMING_SYNC_PAGE_SIZE):
+                messages = fetch(session, since, until, INCOMING_SYNC_PAGE_SIZE, offset)
+                if messages is None:
+                    self._incoming_sync_next[session] = now + 300
+                    return
+                for message in messages:
+                    chat_id, alternate = waha_message_chats(message)
+                    message_id = _value_id(message.get("id") or message.get("messageId"))
+                    stamp = _nonnegative_int(message.get("timestamp"))
+                    if (chat_id and message_id and message.get("fromMe") is False
+                            and not message.get("isGroupStatus") and since <= stamp <= until
+                            and not chat_id.endswith(("@broadcast", "@newsletter"))):
+                        rows.append(self._incoming_row(session, chat_id, message_id, stamp, alternate))
+                if len(messages) < INCOMING_SYNC_PAGE_SIZE:
+                    complete = True
+                    break
+            with closing(sqlite3.connect(self.database_path)) as connection, connection:
+                if rows:
+                    self._insert_incoming(connection, rows)
+                if complete:
+                    connection.execute(
+                        "UPDATE chat_incoming_sync SET synced_through=? WHERE session_name=? AND synced_through=?",
+                        (until, session, row[0]),
+                    )
+                    self._incoming_sync_window.pop(session, None)
+                else:
+                    # Keep the cursor on the last complete interval and reduce
+                    # the next request window when many messages have built up.
+                    self._incoming_sync_window[session] = max(1, (until - previous) // 2)
+        except (OSError, RuntimeError, ValueError):
+            # Overview and webhooks still work while the optional endpoint is unavailable.
+            return
+        finally:
+            with self._incoming_sync_lock:
+                self._incoming_sync_active.discard(session)
+
+    def _incoming_overview(self, session, chat_ids, observed):
+        keys = {self._chat_key(session, chat_id): chat_id for chat_id in chat_ids}
+        if not keys:
+            return {}
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            if observed:
+                message_keys = [row[3] for row in observed]
+                placeholders = ",".join("?" for _ in message_keys)
+                known = {key: alias for key, alias in connection.execute(
+                    "SELECT message_key_hmac, alternate_chat_key_hmac FROM chat_incoming_messages "
+                    f"WHERE session_name=? AND message_key_hmac IN ({placeholders})",
+                    (session, *message_keys),
+                )}
+                missing = [row for row in observed if row[3] not in known or (row[2] and not known[row[3]])]
+                with connection:
+                    if missing:
+                        self._insert_incoming(connection, missing)
+            key_rows = ",".join("(?,?)" for _ in keys)
+            rows = connection.execute(
+                f"WITH chat_keys(session_name,chat_key_hmac) AS (VALUES {key_rows}) "
+                "SELECT scope.chat_key_hmac, latest.message_key_hmac, latest.message_timestamp, "
+                " (SELECT COUNT(*) FROM chat_incoming_messages message "
+                "  WHERE message.session_name=scope.session_name "
+                "    AND (message.chat_key_hmac=scope.chat_key_hmac OR message.alternate_chat_key_hmac=scope.chat_key_hmac) "
+                "    AND message.is_unread=1), "
+                " EXISTS (SELECT 1 FROM chat_incoming_messages message "
+                "  WHERE message.session_name=scope.session_name "
+                "    AND (message.chat_key_hmac=scope.chat_key_hmac OR message.alternate_chat_key_hmac=scope.chat_key_hmac) "
+                "    AND message.is_unread=0) "
+                "FROM chat_keys scope JOIN chat_incoming_messages latest ON latest.id=("
+                " SELECT message.id FROM chat_incoming_messages message "
+                " WHERE message.session_name=scope.session_name "
+                " AND (message.chat_key_hmac=scope.chat_key_hmac OR message.alternate_chat_key_hmac=scope.chat_key_hmac) "
+                " ORDER BY message.message_timestamp DESC, message.id DESC LIMIT 1)",
+                tuple(value for key in keys for value in (session, key)),
+            ).fetchall()
+        return {
+            keys[chat_key]: (message_key, timestamp, unread, was_read)
+            for chat_key, message_key, timestamp, unread, was_read in rows
+        }
+
+    def _read_through(self, session, chat_id, visible_keys):
+        if not visible_keys:
+            return 0
+        placeholders = ",".join("(?)" for _ in visible_keys)
+        chat_key = self._chat_key(session, chat_id)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            row = connection.execute(
+                f"WITH rendered(message_key_hmac) AS (VALUES {placeholders}), "
+                "matched AS ("
+                " SELECT MAX(id) AS last_id, MAX(message_timestamp) AS last_timestamp "
+                " FROM chat_incoming_messages JOIN rendered USING (message_key_hmac) "
+                " WHERE session_name=? AND (chat_key_hmac=? OR alternate_chat_key_hmac=?)"
+                "), unseen AS ("
+                " SELECT MIN(id) AS first_id FROM chat_incoming_messages, matched "
+                " WHERE session_name=? AND (chat_key_hmac=? OR alternate_chat_key_hmac=?) AND is_unread=1 "
+                "   AND id <= matched.last_id AND message_timestamp >= matched.last_timestamp "
+                "   AND message_key_hmac NOT IN (SELECT message_key_hmac FROM rendered)"
+                ") SELECT COALESCE(MIN(last_id, COALESCE(first_id-1,last_id)), 0) FROM matched, unseen",
+                (*visible_keys, session, chat_key, chat_key, session, chat_key, chat_key),
+            ).fetchone()
+        return row[0]
+
+    def mark_read(self, session, chat_ref, read_through):
+        """Mark all messages through a cursor from an already loaded chat page."""
+        name = _session_name(session)
+        chat_id = self._decode_chat(name, chat_ref)
+        if type(read_through) is not int or not 0 <= read_through < 2**63:
+            raise ValueError("已读位置无效")
+        key = self._chat_key(name, chat_id)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            if read_through:
+                connection.execute(
+                    "UPDATE chat_incoming_messages SET is_unread=0 "
+                    "WHERE session_name=? AND (chat_key_hmac=? OR alternate_chat_key_hmac=?) AND is_unread=1 AND id<=?",
+                    (name, key, key, read_through),
+                )
+            unread = connection.execute(
+                "SELECT COUNT(*) FROM chat_incoming_messages "
+                "WHERE session_name=? AND (chat_key_hmac=? OR alternate_chat_key_hmac=?) AND is_unread=1",
+                (name, key, key),
+            ).fetchone()[0]
+        return {"session": name, "chat_ref": chat_ref, "unread_count": unread}
 
     def _encode_chat(self, session, chat_id):
         name = _session_name(session)
@@ -648,8 +914,10 @@ class ChatService:
         try:
             connection.execute(
                 "INSERT OR IGNORE INTO chat_notes(session_name, chat_key_hmac, note, updated_at) "
-                "VALUES (?, ?, ?, ?)",
-                (name, key, value, now),
+                "SELECT ?, ?, ?, ? WHERE NOT EXISTS ("
+                "SELECT 1 FROM session_settings WHERE session_name=? AND key='auto_customer_note_enabled' AND value='0'"
+                ")",
+                (name, key, value, now, name),
             )
             connection.commit()
             row = connection.execute(
@@ -790,44 +1058,66 @@ class ChatService:
             connection.close()
         return metadata
 
-    def overview(self, session, limit=30, offset=0, search="", unread_only=False):
+    def overview(self, session, limit=30, offset=0, search="", unread_only=False, auto_note=None):
         name = _session_name(session)
         page_limit = max(1, min(int(limit), 100))
         page_offset = max(0, int(offset))
-        raw_items = self.client.get_chats(name, page_limit, page_offset)
+        client_overview = getattr(self.client, "get_chats_overview", None)
+        get_chats = client_overview if callable(client_overview) else self.client.get_chats
+        raw_items = get_chats(name, page_limit, page_offset)
+        self._sync_incoming(name)
         needle = str(search or "").strip().casefold()
-        normalized = []
-        chat_ids = []
+        chats = []
+        observed = []
         for raw in raw_items:
-            chat_id = _value_id(raw.get("id") or raw.get("chatId"))
+            if not isinstance(raw, dict):
+                continue
+            chat_id = waha_chat_id(raw.get("id") or raw.get("chatId"))
             if not chat_id:
                 continue
+            details = raw.get("_chat") if isinstance(raw.get("_chat"), dict) else raw
+            last = raw.get("lastMessage") if isinstance(raw.get("lastMessage"), dict) else {}
+            message_id = _value_id(last.get("id") or last.get("messageId"))
+            if (message_id and last.get("fromMe") is False and not last.get("isGroupStatus")
+                    and not chat_id.endswith(("@broadcast", "@newsletter"))):
+                source, alternate = waha_message_chats(last)
+                related = alternate if source == chat_id else source
+                if {chat_id.rpartition("@")[2], related.rpartition("@")[2]} != {"c.us", "lid"}:
+                    related = ""
+                observed.append(self._incoming_row(name, chat_id, message_id, last.get("timestamp"), related))
+            chats.append((chat_id, raw, details, last))
+        chat_ids = [chat_id for chat_id, _, _, _ in chats]
+        metadata = self._overview_metadata(name, chat_ids)
+        incoming = self._incoming_overview(name, chat_ids, observed)
+        items = []
+        for chat_id, raw, details, last in chats:
             contact_name = _limited_text(
                 raw.get("name") or raw.get("title") or raw.get("pushName") or chat_id.split("@", 1)[0],
                 120,
             )
             display_id = chat_id.split("@", 1)[0]
-            last = raw.get("lastMessage") if isinstance(raw.get("lastMessage"), dict) else {}
             last_text = _limited_text(
-                last.get("body") or last.get("text") or last.get("caption") or raw.get("lastMessageText"),
+                last.get("body") or last.get("text") or last.get("caption") or raw.get("lastMessageText")
+                or ("[媒体消息]" if last.get("hasMedia") else ""),
                 300,
             )
-            unread = max(0, int(raw.get("unreadCount") or raw.get("unread") or 0))
+            message_key, message_timestamp, unread, was_read = incoming.get(chat_id, ("", 0, 0, False))
+            if not was_read:
+                unread = max(unread, _nonnegative_int(details.get("unreadCount", details.get("unread"))))
+            timestamp = max(message_timestamp, _nonnegative_int(
+                last.get("timestamp") or details.get("conversationTimestamp")
+                or raw.get("messageTimestamp") or raw.get("timestamp")
+            ))
+            chat_metadata = metadata[chat_id]
+            note = chat_metadata["note"]
+            if not note and callable(auto_note):
+                note = auto_note(name, chat_id, raw) or ""
             if unread_only and unread == 0:
                 continue
-            if needle and needle not in f"{contact_name} {display_id} {last_text}".casefold():
+            if needle and needle not in f"{contact_name} {display_id} {last_text} {note}".casefold():
                 continue
-            timestamp = int(
-                last.get("timestamp") or raw.get("messageTimestamp") or raw.get("timestamp") or 0
-            )
             state = self._takeover_state_by_id(name, chat_id)
             chat_ref = self._encode_chat(name, chat_id)
-            normalized.append((chat_id, chat_ref, contact_name, display_id, last_text, unread, timestamp, state))
-            chat_ids.append(chat_id)
-        metadata = self._overview_metadata(name, chat_ids)
-        items = []
-        for chat_id, chat_ref, contact_name, display_id, last_text, unread, timestamp, state in normalized:
-            chat_metadata = metadata.get(chat_id, {"note": "", "labels": []})
             labels = chat_metadata.get("labels", [])
             visible_labels = labels[:4]
             items.append({
@@ -837,12 +1127,14 @@ class ChatService:
                     f"/api/chat/sessions/{quote(name, safe='')}/avatar?"
                     + urlencode({"chat_ref": chat_ref})
                 ),
-                "note": chat_metadata.get("note", ""),
+                "note": note,
                 "labels": visible_labels,
                 "label_overflow": max(0, len(labels) - len(visible_labels)),
                 "display_id": display_id,
                 "is_group": chat_id.endswith("@g.us"),
                 "unread_count": unread,
+                "last_incoming_ref": message_key,
+                "last_incoming_timestamp": message_timestamp,
                 "timestamp": timestamp,
                 "last_message": last_text,
                 "takeover_state": state["state"],
@@ -865,6 +1157,7 @@ class ChatService:
             name, chat_id, page_limit, page_offset, before, download_media=False
         )
         items = []
+        visible_incoming = set()
         for raw in raw_items:
             message_id = _value_id(raw.get("id") or raw.get("messageId"))
             if not message_id:
@@ -875,6 +1168,8 @@ class ChatService:
             has_media = bool(raw.get("hasMedia") or media)
             if not body and not caption and not has_media:
                 continue
+            if not raw.get("fromMe") and not raw.get("isGroupStatus"):
+                visible_incoming.add(self._incoming_message_key(name, chat_id, message_id))
             items.append({
                 "message_ref": self._encode_message(name, chat_id, message_id),
                 "timestamp": int(raw.get("timestamp") or 0),
@@ -896,6 +1191,8 @@ class ChatService:
             "offset": page_offset,
             "next_offset": page_offset + len(raw_items),
             "has_more": len(raw_items) >= page_limit,
+            "read_through": self._read_through(name, chat_id, visible_incoming)
+            if page_offset == 0 and before is None else 0,
             "takeover": self._takeover_state_by_id(name, chat_id),
         }
 
