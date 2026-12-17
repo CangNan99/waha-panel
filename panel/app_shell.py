@@ -85,7 +85,7 @@ def controller_source(view):
         if not script.startswith(prefix) or not script.endswith("})();"):
             raise ValueError("聊天控制器结构无效")
         script = script[len(prefix):-len("})();")]
-        resume = "messageFollowLatest=true;setMobileView(state.selected?'conversation':'list');loadChats().catch(()=>{});if(state.selected){requestAnimationFrame(scrollToBottom);loadMessages({open:true}).catch(()=>{});}connectEvents();"
+        resume = "refreshChatActivity();connectEvents();"
         pause = "resetNoteWork();state.eventSource?.close();state.eventSource=null;stopPolling();stopMachineTranslation();state.messageAbort?.abort();messageResizeObserver?.disconnect();messageResizeObserver=null;messageScrollProgrammatic=false;state.messageLoading=false;state.chatLoading=false;state.messageReloadQueued=false;state.chatReloadQueued=false;"
         dispose = "removeImage();composerDraftByChat.clear();state.messageCache.clear();state.messages=[];state.chats=[];state.selected=null;state.translationByMessage.clear();state.csrf='';"
     elif view == "dashboard":
@@ -95,7 +95,7 @@ def controller_source(view):
     else:
         resume = "if(!document.body.dataset.dirty)loadSettings().catch(()=>{});loadKnowledge().catch(()=>{});"
         pause = ""
-        dispose = "csrfToken='';$('aiKey').value='';$('iptvKey').value='';"
+        dispose = "csrfToken='';$('aiKey').value='';"
     # The adapter gives canonical code a root-scoped document and bounded resources.
     return (
         "import {createLegacyView} from '/assets/ui/lifetime.js';\n"

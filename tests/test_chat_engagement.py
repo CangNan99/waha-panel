@@ -118,12 +118,12 @@ class EngagementSchemaTests(unittest.TestCase):
         )
         connection.execute(
             "INSERT INTO customer_system_labels(session_name,chat_key_hmac,label,created_at,updated_at) "
-            "VALUES ('default','chat-key','IPTV测试过',1,1)"
+            "VALUES ('default','chat-key','高意向',1,1)"
         )
         with self.assertRaises(sqlite3.IntegrityError):
             connection.execute(
                 "INSERT INTO customer_system_labels(session_name,chat_key_hmac,label,created_at,updated_at) "
-                "VALUES ('default','chat-key','IPTV测试过',1,1)"
+                "VALUES ('default','chat-key','高意向',1,1)"
             )
         connection.close()
 
@@ -405,21 +405,21 @@ class ChatServiceEngagementTests(unittest.TestCase):
     def test_system_label_is_idempotent_and_isolated(self):
         self.service.add_manual_label("default", self.item["chat_ref"], "VIP")
         self.service.save_summary_and_ai_labels("default", self.item["chat_ref"], {"summary": "中文总结"}, ["高意向"])
-        self.service.add_system_label_by_chat_id("default", "chat-1@c.us", "IPTV测试过")
-        self.service.add_system_label_by_chat_id("default", "chat-1@c.us", "IPTV测试过")
+        self.service.add_system_label_by_chat_id("default", "chat-1@c.us", "高意向")
+        self.service.add_system_label_by_chat_id("default", "chat-1@c.us", "高意向")
         support_item = self.service.overview("support")["items"][0]
-        self.service.add_system_label_by_chat_id("support", "chat-1@c.us", "IPTV测试过")
+        self.service.add_system_label_by_chat_id("support", "chat-1@c.us", "高意向")
         labels = self.service.customer_labels("default", self.item["chat_ref"])
         records = self.service.customer_label_records("default", self.item["chat_ref"])
         self.assertEqual(labels["manual"], ["VIP"])
         self.assertEqual(labels["ai"], ["高意向"])
-        self.assertEqual(labels["system"], ["IPTV测试过"])
+        self.assertEqual(labels["system"], ["高意向"])
         self.assertEqual(len(records["system"]), 1)
-        self.assertEqual(records["system"][0]["label"], "IPTV测试过")
+        self.assertEqual(records["system"][0]["label"], "高意向")
         support_labels = self.service.customer_labels("support", support_item["chat_ref"])
-        self.assertEqual(support_labels["system"], ["IPTV测试过"])
+        self.assertEqual(support_labels["system"], ["高意向"])
         overview_labels = self.service.overview("default")["items"][0]["labels"]
-        self.assertTrue(any(item["source"] == "system" and item["label"] == "IPTV测试过" for item in overview_labels))
+        self.assertTrue(any(item["source"] == "system" and item["label"] == "高意向" for item in overview_labels))
         connection = sqlite3.connect(self.database)
         self.assertEqual(connection.execute("SELECT COUNT(*) FROM customer_system_labels").fetchone()[0], 2)
         connection.close()
@@ -703,11 +703,11 @@ class AutomationSchedulerTests(unittest.TestCase):
     def test_stable_client_request_id_reuses_matching_system_task(self):
         first = self.automation.create_task(
             "default", self.chat_ref, "12h", "FIXED", "请告诉我测试体验。",
-            client_request_id="iptv-manual-follow-up:card-1",
+            client_request_id="legacy-follow-up:case-1",
         )
         second = self.automation.create_task(
             "default", self.chat_ref, "12h", "FIXED", "请告诉我测试体验。",
-            client_request_id="iptv-manual-follow-up:card-1",
+            client_request_id="legacy-follow-up:case-1",
         )
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(self.automation.list_tasks("default", self.chat_ref)["items"], [first])

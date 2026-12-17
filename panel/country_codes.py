@@ -6,11 +6,18 @@ import re
 # Keep the map explicit so the matching behavior is deterministic and easy to
 # extend.  Prefixes are checked from longest to shortest below.
 _COUNTRY_CODES = {
+    "961": "黎巴嫩",
+    "962": "约旦",
+    "963": "叙利亚",
+    "964": "伊拉克",
     "971": "阿联酋",
     "966": "沙特阿拉伯",
+    "880": "孟加拉国",
+    "234": "尼日利亚",
     "86": "中国",
     "44": "英国",
     "91": "印度",
+    "92": "巴基斯坦",
     "1": "美国/加拿大",
     "81": "日本",
     "61": "澳大利亚",

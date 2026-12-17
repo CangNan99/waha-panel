@@ -92,27 +92,9 @@ test('product image search and match diagnostics wire real browser behavior', as
   assert.match(nodes.get('matchNotice').textContent, /不会发送 WhatsApp/);
 });
 
-test('IPTV shared playback server is labeled, restored, and included in settings saves', () => {
-  assert.ok(/<label for="iptvPlaybackServer">播放服务器地址<\/label><input id="iptvPlaybackServer" type="url"/.test(appSource), 'expected a labeled playback server URL input');
-  const source = scripts.find(([, body]) => body.includes('function collectIptvSettings()'))?.[1];
-  const render = source?.match(/    function renderIptvSettings\(data\) \{[\s\S]*?\n    \}/)?.[0];
-  const collect = source?.match(/    function collectIptvSettings\(\) \{[\s\S]*?\n    \}/)?.[0];
-  assert.ok(render && collect);
-  const nodes = new Map(['iptvPanel','iptvEnabled','iptvPack','iptvDailyLimit','iptvDurationConfirmed',
-    'iptvKeyState','iptvKey','clearIptvKey','iptvPlaybackServer'].map(id => [id, {value:'',checked:false}]));
-  const context = vm.createContext({$: id => nodes.get(id)});
-  vm.runInContext(`let iptvAvailable = false; ${render}\n${collect}`, context);
-  context.config = {enabled:true,pack:'all',daily_limit:20,duration_confirmed:true,api_key_configured:true,
-    playback_server:'http://playback.example'};
-  vm.runInContext('renderIptvSettings(config)', context);
-  assert.equal(nodes.get('iptvPlaybackServer').value, 'http://playback.example');
-  nodes.get('iptvPlaybackServer').value = ' https://other.example:8443 ';
-  const payload = vm.runInContext('collectIptvSettings()', context);
-  assert.equal(payload.playback_server, 'https://other.example:8443');
-  assert.equal(payload.api_key, '');
-  delete context.config.playback_server;
-  vm.runInContext('renderIptvSettings(config)', context);
-  assert.equal(nodes.get('iptvPlaybackServer').value, '');
+test('retired provider settings are absent from the reply settings page', () => {
+  assert.doesNotMatch(appSource, /iptvPanel|iptvPlaybackServer|collectIptvSettings|\/api\/iptv\//);
+  assert.match(appSource, /id="autoCustomerNoteEnabled"/);
 });
 
 test('every inline script in panel/app.py has valid JavaScript syntax', () => {
@@ -288,7 +270,7 @@ test('chat message refresh reuses keyed rows and preserves active scrolling', ()
   assert.match(chatSource, /messageScrollGeneration/);
   assert.match(chatSource, /const scrollGeneration=messageScrollGeneration/);
   assert.match(chatSource, /const scrollChanged=scrollGeneration!==messageScrollGeneration/);
-  assert.match(chatSource, /else if\(open&&!scrollChanged\)scrollToBottom\(\)/);
+  assert.match(chatSource, /!scrollChanged&&isConversationVisible\(\)&&\(open\|\|\(wasAtBottom&&messageFollowLatest\)\)\)scrollToBottom\(\)/);
   assert.doesNotMatch(chatSource, /area\.scrollTop=Math\.min\(previousScrollTop/);
 });
 
@@ -386,6 +368,16 @@ test('visual redesign keeps Bento overrides isolated to the page templates', () 
   assert.match(appSource, /Bento visual system: multi-session dashboard/);
   assert.match(appSource, /Bento visual system: automation settings/);
   assert.match(chatSource, /Bento visual system: chat workspace/);
+});
+
+test('session cards expose unread state and cross-account account switching', () => {
+  assert.match(appSource, /unread/);
+  assert.match(appSource, /unread_count/);
+  assert.match(appSource, /unread_chats/);
+  assert.match(chatSource, /sessionSelect/);
+  assert.match(chatSource, /sessionUnread|unread_count/);
+  assert.ok(chatSource.includes('/api/events?after='));
+  assert.match(chatSource, /syncSessionLinks/);
 });
 
 test('QR reveal and pairing states are explicit and resource-safe', () => {
@@ -544,4 +536,3 @@ test('overview metrics use session data and navigation follows the selected sess
   assert.equal(getNode('chatLink').href, '#');
   assert.equal(getNode('chatLink').attributes['aria-disabled'], 'true');
 });
-

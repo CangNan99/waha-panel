@@ -4,7 +4,7 @@
 
 ## 界面预览
 
-1.0.30 improves automatic customer country/name notes for WAHA 2026.11.1 webhook payloads and keeps reliable session deletion on top of the 1.0.29 release. The screenshots below use demonstration data.
+1.0.31 adds cross-account unread indicators, faster account switching, and live alerts for messages arriving on another WhatsApp account. It also removes the retired IPTV trial and provisioning controls. The screenshots below use demonstration data.
 
 ![状态概览](docs/assets/overview-1.0.15.png)
 
@@ -54,7 +54,6 @@ pwsh -File .\install.ps1
 - 多 WhatsApp 会话统一管理
 - AI 自动回复、摘要和标签
 - Administrator product image library with strict product-tag matching and direct AI sending
-- IPTV 测试账号自动开通、加密保存与重复领取保护（[配置说明](docs/iptv-trials.md)）
 - 聊天列表、消息收发和人工接管
 - 打开聊天时定位最新消息，新消息到达时自动跟随
 - 图片、文字等消息发送
@@ -92,6 +91,7 @@ pwsh -File .\update.ps1 -Component waha
 | 版本 | 更新内容 | 详细说明 |
 | --- | --- | --- |
 | 1.0.29 | Added automatic customer country/name notes, safe phone fallback, and reliable session deletion while preserving 1.0.28 image and marketing features. | [docs/releases/1.0.29.md](docs/releases/1.0.29.md) |
+| 1.0.31 | Added cross-account unread badges, faster account switching, live cross-account alerts, and retired IPTV trial/provisioning controls. | [docs/releases/1.0.31.md](docs/releases/1.0.31.md) |
 | 1.0.30 | Added WAHA metadata fallback for automatic customer notes and preserved 1.0.29 session deletion behavior. | [docs/releases/1.0.30.md](docs/releases/1.0.30.md) |
 | 1.0.28 | Added product catalog image recognition, customer-image matching, policy-controlled chat and marketing image delivery, and the AI profile test-route fix. | [docs/releases/1.0.28.md](docs/releases/1.0.28.md) |
 | 1.0.27 | Added account-scoped AI marketing scans with pause controls, daily caps, cooldowns, opt-out checks, and idempotent delivery on top of the 1.0.26 multimodal and chat-management release. | [docs/releases/1.0.27.md](docs/releases/1.0.27.md) |
@@ -141,6 +141,6 @@ pwsh -File .\backup.ps1
 当前镜像版本：
 
 - `devlikeapro/waha:latest-2026.9.1`
-`docker.io/cangnan88/waha-panel:1.0.30`
+`docker.io/cangnan88/waha-panel:1.0.31`
 
 如需域名访问，只反代到面板端口 `127.0.0.1:3003`。WAHA API 端口 `3002` 默认不应公开。请在反向代理层启用 HTTPS，并确保代理不会记录 `Authorization`、APIKey 或密码字段。

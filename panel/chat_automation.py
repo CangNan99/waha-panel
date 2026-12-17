@@ -23,6 +23,8 @@ DELAY_SECONDS = {
     "15d": 1_296_000,
 }
 TASK_MODES = {"AI", "FIXED"}
+# Keep scheduled tasks from the retired card integration as history.
+RETIRED_FOLLOW_UP = "iptv-manual-follow-up:*"
 PUBLIC_TASK_COLUMNS = (
     "id", "created_at", "due_at", "updated_at", "delay_code", "mode", "state",
     "skip_reason", "error_code", "error_message", "claimed_at", "completed_at",
@@ -180,8 +182,9 @@ class ChatAutomationService:
         try:
             rows = connection.execute(
                 "SELECT * FROM follow_up_tasks WHERE session_name=? AND chat_key_hmac=? "
+                "AND client_request_id NOT GLOB ? "
                 "ORDER BY created_at DESC,id DESC",
-                (str(session), chat_key),
+                (str(session), chat_key, RETIRED_FOLLOW_UP),
             ).fetchall()
         finally:
             connection.close()
@@ -224,8 +227,9 @@ class ChatAutomationService:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT * FROM follow_up_tasks WHERE state='PENDING' AND due_at<=? "
+                "AND client_request_id NOT GLOB ? "
                 "ORDER BY due_at,id LIMIT 1",
-                (now,),
+                (now, RETIRED_FOLLOW_UP),
             ).fetchone()
             if row is None:
                 connection.commit()

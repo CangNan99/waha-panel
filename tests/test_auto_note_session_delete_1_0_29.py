@@ -106,6 +106,88 @@ class AutoNoteSessionDeleteTests(unittest.TestCase):
             "中国客户 B",
         )
 
+    def test_webhook_uses_structured_sender_before_top_level_recipient(self):
+        chat_id = "8613800138000@c.us"
+        payload = {
+            "event": "message.any",
+            "session": "default",
+            "payload": {
+                "id": "metadata-sender-1",
+                "to": "447700900000@c.us",
+                "body": "你好",
+                "_data": {"from": {"user": "8613800138000", "server": "c.us"}, "notifyName": "客户 B"},
+            },
+        }
+        self.state.handle_webhook(json.dumps(payload).encode(), dispatch=False)
+        self.assertEqual(self.state.chat._note_for_id("default", chat_id)["note"], "中国客户 B")
+        self.assertEqual(self.state.chat._note_for_id("default", payload["payload"]["to"])["note"], "")
+
+    def test_automatic_note_switch_is_independent_for_each_session(self):
+        chat_id = "8613800138000@c.us"
+        self.assertTrue(self.state.settings_payload("default").get("auto_customer_note_enabled"))
+        saved = self.state.save_settings({"auto_customer_note_enabled": False}, "default")
+        self.assertFalse(saved["auto_customer_note_enabled"])
+        self.state._auto_note_for_incoming("default", chat_id, {"pushName": "客户"}, {})
+        self.state._auto_note_for_incoming("sales", chat_id, {"pushName": "客户"}, {})
+        self.assertEqual(self.state.chat._note_for_id("default", chat_id)["note"], "")
+        self.assertEqual(self.state.chat._note_for_id("sales", chat_id)["note"], "中国客户")
+
+    def test_listing_backfills_named_contacts_without_a_webhook_and_preserves_manual_notes(self):
+        chat_id = "8613800138000@c.us"
+        chats = self.state.chat_overview("default")["items"]
+        self.assertEqual(chats[0]["note"], "中国客户 A")
+        self.assertEqual(self.state.chat._note_for_id("default", chat_id)["note"], "中国客户 A")
+        self.state.chat.save_note("default", chats[0]["chat_ref"], "手工备注")
+        self.assertEqual(self.state.chat_overview("default")["items"][0]["note"], "手工备注")
+
+    def test_listing_uses_the_syrian_country_code_in_a_customer_note(self):
+        self.client.get_chats = lambda *_args: [{"id": "963900000001@c.us", "name": "测试客户"}]
+        self.assertEqual(self.state.chat_overview("default")["items"][0]["note"], "叙利亚测试客户")
+
+    def test_lid_requires_a_real_phone_number_for_country(self):
+        lid = "44700000000001@lid"
+        self.state._auto_note_for_incoming("default", lid, {"pushName": "真实客户"}, {})
+        self.assertEqual(self.state.chat._note_for_id("default", lid)["note"], "")
+        self.client.get_phone_for_lid = lambda _session, _lid: "8613800138000@c.us"
+        self.state._auto_note_for_incoming("default", lid, {"pushName": "真实客户"}, {})
+        self.assertEqual(self.state.chat._note_for_id("default", lid)["note"], "中国真实客户")
+
+    def test_gows_group_status_never_creates_a_customer_note(self):
+        chat_id = "8613800138000@c.us"
+        payload = {
+            "event": "message",
+            "session": "default",
+            "payload": {"id": "group-status-1", "from": chat_id, "body": "状态", "isGroupStatus": True},
+        }
+        self.state.handle_webhook(json.dumps(payload).encode(), dispatch=False)
+        self.assertEqual(self.state.chat._note_for_id("default", chat_id)["note"], "")
+
+    def test_gows_webhook_note_and_unread_use_the_phone_chat_when_sender_is_linked(self):
+        linked = "987654321012345@lid"
+        payload = {
+            "event": "message.any",
+            "session": "default",
+            "payload": {
+                "id": f"false_{linked}_ExampleGows",
+                "from": linked,
+                "fromMe": False,
+                "body": "你好",
+                "_data": {"Info": {
+                    "Chat": linked, "SenderAlt": "8613800138000:4@s.whatsapp.net", "PushName": "客户 G",
+                }},
+            },
+        }
+        encoded = json.dumps(payload).encode()
+        self.state.handle_webhook(encoded, dispatch=False)
+        self.state.handle_webhook(encoded, dispatch=False)
+        chat = self.state.chat_overview("default")["items"][0]
+        self.assertEqual(chat["note"], "中国客户 G")
+        self.assertEqual(chat["unread_count"], 1)
+        _, events = self.state.chat.broker.wait("default", 0, timeout=0)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["chat_ref"], chat["chat_ref"])
+        self.assertEqual(events[0]["incoming_ref"], chat["last_incoming_ref"])
+
     def test_deleted_session_stays_hidden_until_remote_disappears(self):
         self.state.sessions_payload()
         self.assertEqual(self.state.delete_session("sales"), {"deleted": True, "session": "sales"})

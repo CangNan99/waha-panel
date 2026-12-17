@@ -276,22 +276,22 @@ class QrAndReleaseTests(unittest.TestCase):
         readme = (root / "README.md").read_text(encoding="utf-8")
         readme_zh = (root / "README.zh-CN.md").read_text(encoding="utf-8")
 
-        self.assertEqual(release["tag"], "1.0.30")
-        self.assertEqual(release["version"], "1.0.30")
-        self.assertIn("${PANEL_IMAGE:-docker.io/cangnan88/waha-panel:1.0.30}", compose)
-        self.assertIn("${PANEL_VERSION:-1.0.30}", compose)
-        self.assertIn('os.environ.get("PANEL_VERSION", "1.0.30")', (root / "panel" / "app.py").read_text(encoding="utf-8"))
+        self.assertEqual(release["tag"], "1.0.31")
+        self.assertEqual(release["version"], "1.0.31")
+        self.assertIn("${PANEL_IMAGE:-docker.io/cangnan88/waha-panel:1.0.31}", compose)
+        self.assertIn("${PANEL_VERSION:-1.0.31}", compose)
+        self.assertIn('os.environ.get("PANEL_VERSION", "1.0.31")', (root / "panel" / "app.py").read_text(encoding="utf-8"))
         self.assertIn("mem_limit: 512m", compose)
         for installer in (env_example, install_sh, install_ps1):
-            self.assertIn("PANEL_IMAGE=docker.io/cangnan88/waha-panel:1.0.30", installer)
-            self.assertIn("PANEL_VERSION=1.0.30", installer)
+            self.assertIn("PANEL_IMAGE=docker.io/cangnan88/waha-panel:1.0.31", installer)
+            self.assertIn("PANEL_VERSION=1.0.31", installer)
             self.assertNotIn("PANEL_IMAGE=docker.io/cangnan88/waha-panel:1.0.2\n", installer)
             self.assertNotIn("PANEL_VERSION=1.0.2\n", installer)
-        self.assertIn("docker.io/cangnan88/waha-panel:1.0.30", install_docs)
+        self.assertIn("docker.io/cangnan88/waha-panel:1.0.31", install_docs)
         self.assertIn("1.0.2", release_plan)
         self.assertIn("1.0.2", release_design)
-        self.assertIn("docker.io/cangnan88/waha-panel:1.0.30", readme)
-        self.assertIn("docker.io/cangnan88/waha-panel:1.0.30", readme_zh)
+        self.assertIn("docker.io/cangnan88/waha-panel:1.0.31", readme)
+        self.assertIn("docker.io/cangnan88/waha-panel:1.0.31", readme_zh)
         for backup in ((root / "backup.sh").read_text(encoding="utf-8"), (root / "backup.ps1").read_text(encoding="utf-8")):
             self.assertIn("product-images", backup)
             self.assertIn("panel_data", backup)
@@ -309,7 +309,7 @@ class QrAndReleaseTests(unittest.TestCase):
         self.assertIn("(INSTALL.zh-CN.md)", readme_zh)
 
     def test_update_service_defaults_to_panel_1_0_26(self):
-        self.assertEqual(UpdateService().current["panel"], "1.0.30")
+        self.assertEqual(UpdateService().current["panel"], "1.0.31")
         self.assertEqual(UpdateService().current["waha"], "latest-2026.9.1")
 
 
@@ -510,7 +510,7 @@ class ChatPageRegressionTests(unittest.TestCase):
         self.assertIn("messageScrollGeneration", page)
         self.assertIn("const scrollGeneration=messageScrollGeneration", page)
         self.assertIn("const scrollChanged=scrollGeneration!==messageScrollGeneration", page)
-        self.assertIn("else if(open&&!scrollChanged)scrollToBottom()", page)
+        self.assertIn("else if(!scrollChanged&&isConversationVisible()&&(open||(wasAtBottom&&messageFollowLatest)))scrollToBottom()", page)
         self.assertNotRegex(page, r"area\.scrollTop=Math\.min\(previousScrollTop")
 
     def test_message_rendering_skips_empty_non_media_rows(self):
@@ -524,8 +524,9 @@ class ChatPageRegressionTests(unittest.TestCase):
         self.assertIn("function isMessageNearBottom(area)", page)
         self.assertIn("function showLatestMessageNotice(visible)", page)
         self.assertIn("loadMessages({background:Boolean(cached),open:true})", page)
-        self.assertIn("if(newerMessage&&!wasAtBottom&&!older)showLatestMessageNotice(true)", page)
-        self.assertIn("if(open&&!scrollChanged)scrollToBottom()", page)
+        self.assertIn("const newerMessage=!older", page)
+        self.assertIn("!item.from_me&&!knownRefs.has(item.message_ref)", page)
+        self.assertIn("if(newIncoming&&!wasAtBottom)showLatestMessageNotice(true)", page)
 
     def test_chat_engagement_state_and_accessibility_guards(self):
         page = chat_management_page("default")

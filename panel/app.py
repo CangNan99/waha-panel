@@ -33,25 +33,9 @@ except ImportError:
     from auto_reply_policy import AutoReplyPolicy, active_window_start, message_timestamp
 
 try:
-    from .iptv_service import (
-        IptvService,
-        IptvError,
-        LANGUAGES as IPTV_LANGUAGES,
-        classify_trial_intent,
-        explicit_trial_request,
-        infer_trial_language,
-        infer_customer_language_from_history,
-    )
+    from .iptv_service import IptvCredentialError, IptvCredentialRedactor
 except ImportError:
-    from iptv_service import (
-        IptvService,
-        IptvError,
-        LANGUAGES as IPTV_LANGUAGES,
-        classify_trial_intent,
-        explicit_trial_request,
-        infer_trial_language,
-        infer_customer_language_from_history,
-    )
+    from iptv_service import IptvCredentialError, IptvCredentialRedactor
 
 try:
     from .monitoring_service import MonitoringService, safe_log_message
@@ -103,6 +87,9 @@ try:
         SendConflictError,
         format_media_context,
         sanitize_context_content,
+        waha_chat_id,
+        waha_message_chats,
+        waha_message_info,
     )
     from .chat_automation import ChatAutomationService
     from .marketing_automation import DEFAULT_MARKETING_PROMPT, MarketingAutomationError, MarketingAutomationService
@@ -159,6 +146,9 @@ except ImportError:  # Supports the existing `python app.py` container entrypoin
         SendConflictError,
         format_media_context,
         sanitize_context_content,
+        waha_chat_id,
+        waha_message_chats,
+        waha_message_info,
     )
     from chat_automation import ChatAutomationService
     from marketing_automation import DEFAULT_MARKETING_PROMPT, MarketingAutomationError, MarketingAutomationService
@@ -199,6 +189,7 @@ DEFAULT_SESSION_NAME = "default"
 DEFAULT_SESSION_DISPLAY_NAME = "默认会话"
 DEFAULT_SETTINGS = {
     "auto_reply_enabled": "0",
+    "auto_customer_note_enabled": "1",
     "auto_reply_all_day": "0",
     "weekly_reply_windows": json.dumps({}, ensure_ascii=False),
     "persona": "",
@@ -861,6 +852,8 @@ def init_db(path, seed_business=True):
         connection.executescript(glm_migration.read_text(encoding="utf-8"))
         session_delete_migration = Path(__file__).with_name("migrations") / "025_session_delete_tombstones.sql"
         connection.executescript(session_delete_migration.read_text(encoding="utf-8"))
+        chat_incoming_migration = Path(__file__).with_name("migrations") / "026_chat_incoming_messages.sql"
+        connection.executescript(chat_incoming_migration.read_text(encoding="utf-8"))
         admin_migration_path = Path(__file__).with_name("migrations") / "005_admin_users.sql"
         connection.executescript(admin_migration_path.read_text(encoding="utf-8"))
         apply_admin_migration(connection)
@@ -1044,6 +1037,40 @@ class WahaClient:
         })
         return self._list_result(self.request_json(f"/api/{name}/chats?{query}"))
 
+    def get_chats_overview(self, session_name=DEFAULT_SESSION_NAME, limit=30, offset=0):
+        name = self._session_path(session_name)
+        query = urlencode({"limit": limit, "offset": offset})
+        try:
+            return self._list_result(self.request_json(f"/api/{name}/chats/overview?{query}"))
+        except WahaApiError as error:
+            if error.status not in {404, 405, 501}:
+                raise
+            return self.get_chats(session_name, limit, offset)
+
+    def get_phone_for_lid(self, session_name, chat_id):
+        name = self._session_path(session_name)
+        lid = quote(chat_id, safe="")
+        result = self.request_json(f"/api/{name}/lids/{lid}")
+        return result.get("pn") if isinstance(result, dict) else None
+
+    def get_recent_incoming(self, session_name, since, until, limit=100, offset=0):
+        name = self._session_path(session_name)
+        query = urlencode({
+            "limit": limit,
+            "offset": offset,
+            "downloadMedia": "false",
+            "filter.fromMe": "false",
+            "filter.timestamp.gte": since,
+            "filter.timestamp.lte": until,
+        })
+        try:
+            result = self.request_json(f"/api/{name}/chats/all/messages?{query}")
+        except WahaApiError as error:
+            if error.status in {404, 405, 501}:
+                return None
+            raise
+        return self._list_result(result)
+
     def get_messages(self, session_name, chat_id, limit=50, offset=0, before=None,
                      download_media=False):
         name = self._session_path(session_name)
@@ -1190,7 +1217,7 @@ class PanelState:
         self.product_match = ProductMatchService()
         self._admin_db_auth = as_bool(os.environ.get("PANEL_ADMIN_DB_AUTH", "0"))
         self._update_service = UpdateService(
-            current_panel=os.environ.get("PANEL_VERSION", "1.0.30"),
+            current_panel=os.environ.get("PANEL_VERSION", "1.0.31"),
             current_waha=os.environ.get("WAHA_IMAGE_TAG", "latest-2026.9.1"),
         )
         self.sleep_fn = sleep_fn or time.sleep
@@ -1209,7 +1236,7 @@ class PanelState:
         self.glm = None
         self.generated_images = GeneratedImageStore()
         self.data_cipher = None
-        self.iptv = None
+        self.credential_redactor = None
         self.csrf_token = None
         self.chat_capability_error = "面板数据加密密钥未配置"
         self._translation_limit_lock = threading.Lock()
@@ -1330,16 +1357,7 @@ class PanelState:
         ).digest()
         codec = ReferenceCodec(cipher)
         self.data_cipher = cipher
-        self.iptv = IptvService(
-            self.database_path,
-            cipher,
-            secret,
-            clock=self.clock,
-            send_callback=self._send_text,
-            label_callback=self._iptv_retry_label,
-            retry_allowed=self._iptv_retry_allowed,
-            manual_delivery_callback=self.record_iptv_manual_delivery_success,
-        )
+        self.credential_redactor = IptvCredentialRedactor(self.database_path, cipher, secret)
         self.csrf_token = derive_csrf_token(secret)
         self.chat = ChatService(
             self.database_path,
@@ -1358,7 +1376,7 @@ class PanelState:
         self.translation = TranslationService(
             self.database_path,
             cipher,
-            text_sanitizer=self.iptv.sanitize_external_text,
+            text_sanitizer=self.credential_redactor.sanitize_external_text,
             logger=lambda level, message: self.log(
                 str(level or "INFO").upper(), "translation.service", message, DEFAULT_SESSION_NAME
             ),
@@ -1415,7 +1433,7 @@ class PanelState:
         self.aliyun_translation = AliyunTranslationService(
             self.database_path,
             cipher,
-            text_sanitizer=self.iptv.sanitize_external_text,
+            text_sanitizer=self.credential_redactor.sanitize_external_text,
             logger=lambda level, message: self.log(
                 str(level or "INFO").upper(), "aliyun.translation", message, DEFAULT_SESSION_NAME
             ),
@@ -1443,8 +1461,6 @@ class PanelState:
         return self.chat
 
     def start_background_services(self):
-        if self.iptv is not None and hasattr(self.iptv, "start"):
-            self.iptv.start()
         memory = self.memory
         if memory is not None and hasattr(memory, "start"):
             memory.start()
@@ -1453,8 +1469,6 @@ class PanelState:
             automation.start()
 
     def stop_background_services(self):
-        if self.iptv is not None and hasattr(self.iptv, "stop"):
-            self.iptv.stop()
         memory = self.memory
         if memory is not None and hasattr(memory, "stop"):
             memory.stop()
@@ -1474,49 +1488,6 @@ class PanelState:
             raise TranslationError("AI_BUSY", "已有两项 AI 请求正在处理，请稍后重试")
         with self._translation_limit_lock:
             self._translation_request_times.append(now)
-
-    def _iptv_retry_allowed(self, session_name, chat_id, record_type):
-        try:
-            if session_record(self.client.get_sessions(), session_name) is None:
-                return 'deleted'
-            if record_type == 'manual':
-                return self.chat is not None
-            if self.iptv is None or not self.iptv.settings_payload(session_name).get('enabled'):
-                return False
-            return self.chat is None or not self.chat.is_human_takeover(session_name, chat_id)
-        except Exception:
-            return False
-
-    def _iptv_retry_label(self, session_name, chat_id):
-        if self.chat is None:
-            return
-        self.chat.add_system_label_by_chat_id(session_name, chat_id, 'IPTV测试过')
-
-    def record_iptv_manual_delivery_success(self, session_name, chat_id, card):
-        """Persist post-delivery label and one translated experience follow-up."""
-        if self.chat is None or self.automation is None:
-            return None
-        session = normalize_session_name(session_name or DEFAULT_SESSION_NAME)
-        customer = str(chat_id or '').strip()
-        card_id = str((card or {}).get('id') or '').strip()
-        if not customer or not card_id:
-            return None
-        try:
-            self.chat.add_system_label_by_chat_id(session, customer, 'IPTV测试过')
-        except Exception:
-            self.log('WARN', 'iptv.system_label_failed', '手动卡密已发送，系统标签写入失败（LABEL_WRITE_FAILED）', session)
-        # This source copy is encrypted by ChatAutomationService and is translated
-        # only when the 12-hour task is actually due.
-        fixed_copy = '你好，想了解一下你体验 IPTV 测试账号的效果怎么样？播放是否正常？如果有任何问题，请告诉我。'
-        try:
-            chat_ref = self.chat._encode_chat(session, customer)
-            return self.automation.create_task(
-                session, chat_ref, '12h', 'FIXED', fixed_copy,
-                client_request_id='iptv-manual-follow-up:' + card_id,
-            )
-        except Exception:
-            self.log('WARN', 'iptv.follow_up_failed', '手动卡密已发送，体验跟进任务创建失败（FOLLOW_UP_CREATE_FAILED）', session)
-            return None
 
     def end_translation_request(self):
         self._translation_slots.release()
@@ -2115,6 +2086,7 @@ class PanelState:
         return {
             "session_name": name,
             "auto_reply_enabled": as_bool(values.get("auto_reply_enabled", "0")),
+            "auto_customer_note_enabled": as_bool(values.get("auto_customer_note_enabled", "1")),
             "auto_reply_all_day": as_bool(values.get("auto_reply_all_day", "0")),
             "weekly_reply_windows": normalize_windows(values.get("weekly_reply_windows", "{}")),
             "persona": values.get("persona", ""),
@@ -2173,7 +2145,6 @@ class PanelState:
             ),
             "marketing_campaigns": campaigns,
             "timezone": "Asia/Shanghai",
-            "iptv": self.iptv.settings_payload(name) if self.iptv is not None else None,
         }
 
     def save_settings(self, payload, session_name=DEFAULT_SESSION_NAME):
@@ -2284,6 +2255,8 @@ class PanelState:
             updates["ai_marketing_prompt"] = prompt
         if "auto_reply_enabled" in payload:
             updates["auto_reply_enabled"] = "1" if as_bool(payload["auto_reply_enabled"]) else "0"
+        if "auto_customer_note_enabled" in payload:
+            updates["auto_customer_note_enabled"] = "1" if as_bool(payload["auto_customer_note_enabled"]) else "0"
         if "auto_reply_all_day" in payload:
             updates["auto_reply_all_day"] = "1" if as_bool(payload["auto_reply_all_day"]) else "0"
         if "weekly_reply_windows" in payload:
@@ -2299,17 +2272,12 @@ class PanelState:
             updates["ai_api_key"] = ""
         elif str(payload.get("ai_api_key", "")):
             updates["ai_api_key"] = str(payload["ai_api_key"])
-        if not updates and "iptv" not in payload:
+        if not updates:
             return self.settings_payload(name)
         now = int(time.time())
         connection = sqlite3.connect(self.database_path)
         try:
             connection.execute("BEGIN IMMEDIATE")
-            if "iptv" in payload:
-                if self.iptv is None:
-                    raise ValueError("IPTV 功能需要面板数据加密配置")
-                prepared = self.iptv.prepare_settings(name, payload["iptv"], connection)
-                self.iptv.persist_settings(name, prepared, connection)
             connection.executemany(
                 "INSERT INTO session_settings(session_name, key, value, updated_at) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(session_name, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
@@ -2682,14 +2650,6 @@ class PanelState:
         lines = [
             ("客户" if row["direction"] == "inbound" else "客服")
             + "："
-            + (
-                "[IPTV_TRIAL_INVITATION] "
-                if row["direction"] == "outbound"
-                and str(row.get("origin") or "") == "auto_ai"
-                and re.search(r"\biptv\b", str(row["content"] or ""), re.I)
-                and re.search(r"试用|测试|体验|\b(?:trial|test|try)\b", str(row["content"] or ""), re.I)
-                else ""
-            )
             + str(row["content"] or "").strip()
             for row in rows
             if str(row["content"] or "").strip()
@@ -2713,8 +2673,8 @@ class PanelState:
         name = normalize_session_name(session_name)
         message_key = str(message_id or "").strip()
         text = sanitize_context_content(content)
-        if self.iptv is not None:
-            text = self.iptv.sanitize_context(str(chat_id), text, session=name)
+        if self.credential_redactor is not None:
+            text = self.credential_redactor.sanitize_context(str(chat_id), text, session=name)
         if not message_key or not text:
             return False
         timestamp = int(created_at or self.clock())
@@ -2894,8 +2854,8 @@ class PanelState:
             "temperature": 0,
             "max_tokens": 800,
         }
-        if self.iptv is not None:
-            request_payload["messages"] = [{**message, "content": self.iptv.sanitize_external_text(message["content"])}
+        if self.credential_redactor is not None:
+            request_payload["messages"] = [{**message, "content": self.credential_redactor.sanitize_external_text(message["content"])}
                                            for message in request_payload["messages"]]
         request = Request(
             endpoint,
@@ -3290,18 +3250,6 @@ class PanelState:
                 "客户发送了一张图片。请结合图片内容、图片说明和当前对话上下文回答；"
                 "无法确定图片内容时明确说明，不要编造图片中不存在的信息。"
             )
-        iptv_enabled = bool(include_tools and self.iptv is not None and self.iptv.settings_payload(name)["enabled"])
-        if iptv_enabled:
-            system_parts.append(
-                "IPTV TRIAL RULES: Only call create_iptv_trial when the current customer explicitly requests "
-                "an IPTV trial/test. Questions about pricing, descriptions, playback faults, quoted text, "
-                "historical requests or a refusal do not authorize creation. Use the customer's language. "
-                "Each chat window has one trial opportunity. An unexpired account in this chat window may be reused, "
-                "but never renew it or create another account in that chat window after expiry. "
-                "Never invent account details or claim that a trial was created. The server creates and "
-                "sends the real credentials after the tool succeeds. Do not include a customer ID, "
-                "package, duration, API key or password in tool arguments."
-            )
         product_image_enabled = False
         try:
             product_settings = self.product_images.settings_payload()
@@ -3367,30 +3315,22 @@ class PanelState:
                     },
                 },
             })
-        if iptv_enabled:
-            tools.append({"type": "function", "function": {
-                "name": "create_iptv_trial",
-                "description": "客户明确要求 IPTV 试用时申请测试账号；每个聊天窗口仅限一次，后台决定套餐与时长并发送真实凭据",
-                "parameters": {"type": "object", "additionalProperties": False,
-                    "properties": {"language": {"type": "string", "enum": list(IPTV_LANGUAGES)}},
-                    "required": ["language"]},
-            }})
         if product_image_enabled:
             tools.extend(self.product_image_tool_schema(name, session_product_settings))
         if tools:
             request_payload["tools"] = tools
-        if self.iptv is not None:
+        if self.credential_redactor is not None:
             try:
                 sanitized_messages = []
                 for message in request_payload["messages"]:
                     content = message.get("content")
                     if isinstance(content, str):
-                        content = self.iptv.sanitize_external_text(content)
+                        content = self.credential_redactor.sanitize_external_text(content)
                     elif isinstance(content, list):
                         content = [
                             {
                                 **part,
-                                "text": self.iptv.sanitize_external_text(part.get("text", "")),
+                                "text": self.credential_redactor.sanitize_external_text(part.get("text", "")),
                             }
                             if isinstance(part, dict) and part.get("type") == "text"
                             else part
@@ -3398,7 +3338,7 @@ class PanelState:
                         ]
                     sanitized_messages.append({**message, "content": content})
                 request_payload["messages"] = sanitized_messages
-            except IptvError:
+            except IptvCredentialError:
                 return "", "ai_sensitive_context_unavailable"
         payload = json.dumps(request_payload).encode("utf-8")
         request = Request(endpoint, data=payload, headers={
@@ -3434,10 +3374,6 @@ class PanelState:
                     except (TypeError, ValueError):
                         continue
                     if not isinstance(arguments, dict):
-                        continue
-                    if function.get("name") == "create_iptv_trial" and iptv_enabled:
-                        if set(arguments) == {"language"} and arguments.get("language") in IPTV_LANGUAGES:
-                            return json.dumps(arguments), "iptv_trial_tool"
                         continue
                     if function.get("name") == "send_product_image" and product_image_enabled:
                         if set(arguments) - {"product_key", "variant", "caption", "reason"}:
@@ -3615,61 +3551,6 @@ class PanelState:
             self.log("ERROR", "product_image.send_failed", "产品图片发送未完成", session)
             return {"action": "ignored", "reason": "产品图片发送未完成", "session": session}
 
-    def _execute_iptv_trial(self, session, chat_id, message_id, original_timestamp,
-                            ticket, policy_token, arguments, incoming, context, dispatch):
-        if not dispatch or self.iptv is None or not policy_token or not explicit_trial_request(incoming, context):
-            return {"action": "ignored", "reason": "IPTV 开通条件不满足", "session": session}
-        try:
-            args = json.loads(arguments)
-            if not isinstance(args, dict) or set(args) != {"language"} or args.get("language") not in IPTV_LANGUAGES:
-                raise ValueError()
-        except (ValueError, TypeError):
-            return {"action": "ignored", "reason": "IPTV 工具参数无效", "session": session}
-
-        def allowed():
-            return (self._reply_ticket(session, original_timestamp, chat_id) == ticket
-                    and self.iptv.policy_token(session) == policy_token
-                    and self.iptv.settings_payload(session)["enabled"])
-
-        result = None
-        try:
-            result = self.iptv.create_trial(session, chat_id, message_id, allowed=allowed, language=args["language"])
-            reply = self.iptv.reply_text(result, args["language"])
-            retry_was_pending = self.iptv.retry_pending("automatic", result["id"])
-            with self.iptv.delivery_attempt("automatic", result["id"]):
-                if retry_was_pending and self.iptv.delivery_state("automatic", result["id"]) == "sent":
-                    return {"action": "ignored", "reason": "IPTV 试用已发送", "session": session}
-                with self.reply_policy.lock:
-                    if not allowed():
-                        self.log("INFO", "iptv.cancelled", "试用已保存，发送前条件变化，取消发送", session)
-                        return {"action": "ignored", "reason": "发送前回复条件已变化", "session": session}
-                    self._send_text(session, chat_id, reply, origin="iptv_trial")
-                    try:
-                        self.iptv.mark_delivery(result["id"], True, session=session, chat_id=chat_id, language=args["language"])
-                    except TypeError:
-                        self.iptv.mark_delivery(result["id"], True)
-            try:
-                self.chat.add_system_label_by_chat_id(session, chat_id, "IPTV测试过")
-            except Exception:
-                self.log("WARN", "iptv.system_label_failed", "试用已发送，系统标签写入失败（LABEL_WRITE_FAILED）", session)
-            self.log("INFO", "iptv.sent", "已发送 IPTV 试用（复用）" if result["reused"] else "已创建并发送 IPTV 试用", session)
-            # Webhook acknowledgements, logs and model context never get credentials.
-            return {"action": "replied", "mode": "iptv_trial", "session": session,
-                    "trial_id": result["id"], "text": "IPTV 试用信息已发送"}
-        except IptvError as error:
-            self.log("WARN", "iptv." + error.code, error.public_message, session)
-        except Exception:
-            if result is not None:
-                with self.iptv.delivery_attempt("automatic", result["id"]):
-                    if self.iptv.delivery_state("automatic", result["id"]) != "sent":
-                        try:
-                            self.iptv.mark_delivery(result["id"], False, session=session, chat_id=chat_id,
-                                                     language=(result.get("language") if isinstance(result, dict) else "en"))
-                        except TypeError:
-                            self.iptv.mark_delivery(result["id"], False)
-            self.log("ERROR", "iptv.send_failed", "IPTV 发送结果未确认，已保留原试用记录", session)
-        return {"action": "ignored", "reason": "IPTV 开通或发送未完成，请查看记录", "session": session}
-
     def _record_incoming_activity(self, chat_id, received_at, session_name=DEFAULT_SESSION_NAME):
         name = normalize_session_name(session_name)
         connection = sqlite3.connect(self.database_path)
@@ -3759,10 +3640,7 @@ class PanelState:
         for raw in raw_items if isinstance(raw_items, list) else []:
             if not isinstance(raw, dict):
                 continue
-            raw_id = raw.get("id") or raw.get("chatId")
-            if isinstance(raw_id, dict):
-                raw_id = raw_id.get("_serialized") or raw_id.get("id")
-            if str(raw_id or "") != str(chat_id):
+            if waha_chat_id(raw.get("id") or raw.get("chatId")) != chat_id:
                 continue
             for key in ("name", "title", "pushName", "notifyName"):
                 candidate = self._safe_customer_name(raw.get(key), chat_id)
@@ -3771,32 +3649,68 @@ class PanelState:
             break
         return ""
 
-    def _auto_note_for_incoming(self, session_name, chat_id, message, metadata):
-        if self.chat is None or not str(chat_id or "").strip():
-            return None
-        if self.chat._note_for_id(session_name, str(chat_id))["note"]:
-            return None
-        message = message if isinstance(message, dict) else {}
-        metadata = metadata if isinstance(metadata, dict) else {}
-        data = metadata.get("_data") if isinstance(metadata.get("_data"), dict) else metadata
-        name = ""
-        for source in (message, data):
-            for key in ("notifyName", "pushName", "name", "title"):
+    def _auto_note_name(self, chat_id, *sources):
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            for key in ("notifyName", "pushName", "PushName", "name", "title"):
                 candidate = self._safe_customer_name(source.get(key), chat_id)
                 if candidate:
-                    name = candidate
-                    break
-            if name:
-                break
+                    return candidate
+        return ""
+
+    def _save_customer_auto_note(self, session_name, chat_id, name, phone_id=""):
+        phone_id = phone_id or chat_id
+        if phone_id.endswith("@lid"):
+            resolver = getattr(self.client, "get_phone_for_lid", None)
+            if resolver is None:
+                return ""
+            try:
+                phone_id = waha_chat_id(resolver(session_name, chat_id))
+            except (WahaApiError, OSError):
+                return ""
+        digits, _, suffix = phone_id.partition("@")
+        if (suffix and suffix not in {"c.us", "s.whatsapp.net"}) or not re.fullmatch(r"[0-9]{7,15}", digits):
+            return ""
+        note = customer_note(country_name_for_chat_id(phone_id), name or digits[-4:])
+        return self.chat.save_auto_note(session_name, chat_id, note)["note"]
+
+    def chat_overview(self, session_name, limit=30, offset=0, search="", unread_only=False):
+        def backfill_note(name, chat_id, raw):
+            last = raw.get("lastMessage")
+            inbound = isinstance(last, dict) and last.get("fromMe") is False and not last.get("isGroupStatus")
+            display_name = self._auto_note_name(
+                chat_id, raw, last if inbound else None, last.get("_data") if inbound else None,
+                waha_message_info(last) if inbound else None,
+            )
+            if not display_name:
+                return ""
+            phone_id = ""
+            if chat_id.endswith("@lid") and isinstance(last, dict):
+                primary, alternate = waha_message_chats(last, as_bool(last.get("fromMe")))
+                if primary == chat_id and alternate.endswith("@c.us"):
+                    phone_id = alternate
+                elif alternate == chat_id and primary.endswith("@c.us"):
+                    phone_id = primary
+            return self._save_customer_auto_note(name, chat_id, display_name, phone_id)
+
+        auto_note = as_bool(self._settings(session_name).get("auto_customer_note_enabled", "1"))
+        return self.chat.overview(
+            session_name, limit, offset, search, unread_only,
+            auto_note=backfill_note if auto_note else None,
+        )
+
+    def _auto_note_for_incoming(self, session_name, chat_id, message, metadata):
+        if self.chat is None or not chat_id or not as_bool(
+            self._settings(session_name).get("auto_customer_note_enabled", "1")
+        ):
+            return
+        if self.chat._note_for_id(session_name, chat_id)["note"]:
+            return
+        name = self._auto_note_name(chat_id, message, metadata, waha_message_info(message))
         if not name:
-            name = self._waha_customer_name(session_name, str(chat_id))
-        if not name:
-            prefix = str(chat_id).split("@", 1)[0]
-            digits = "".join(re.findall(r"\d", prefix))
-            name = digits[-4:] if len(digits) > 4 else digits
-        note = customer_note(country_name_for_chat_id(str(chat_id)), name)
-        self.chat.save_auto_note(session_name, str(chat_id), note)
-        return None
+            name = self._waha_customer_name(session_name, chat_id)
+        self._save_customer_auto_note(session_name, chat_id, name)
 
     def _reply_delays(self, _reply, is_hot, session_name=DEFAULT_SESSION_NAME):
         scale = normalize_reply_delay_scale(
@@ -3859,7 +3773,7 @@ class PanelState:
         return DEFAULT_SESSION_NAME
 
     def _publish_chat_event(self, session_name, event_name, message, chat_id, message_id,
-                            from_me, is_media, message_type):
+                            from_me, is_media, message_type, incoming_ref=""):
         if self.chat is None:
             return None
         safe = {
@@ -3884,6 +3798,8 @@ class PanelState:
             safe["chat_ref"] = self.chat._encode_chat(session_name, chat_id)
         if chat_id and message_id:
             safe["message_ref"] = self.chat._encode_message(session_name, chat_id, message_id)
+        if incoming_ref:
+            safe["incoming_ref"] = incoming_ref
         return self.chat.broker.publish(session_name, safe)
 
     def handle_webhook(self, body, headers=None, remote_addr="127.0.0.1", now=None, dispatch=True):
@@ -3898,13 +3814,8 @@ class PanelState:
         self.ensure_managed_session(session_name)
         event_name = str(event.get("event", event.get("type", "message"))).lower()
         message_type = str(message.get("type", "")).lower()
-        from_me = as_bool(message.get("fromMe") or metadata.get("fromMe"))
-        chat_id = str(
-            (message.get("to") if from_me else message.get("from"))
-            or message.get("chatId") or message.get("from") or message.get("to") or ""
-            or (metadata.get("to") if from_me else metadata.get("from"))
-            or metadata.get("chatId") or metadata.get("from") or metadata.get("to") or ""
-        )
+        from_me = as_bool(message.get("fromMe", metadata.get("fromMe")))
+        chat_id, alternate_chat_id = waha_message_chats(message, from_me)
         raw_message_id = message.get("id") or message.get("messageId") or metadata.get("id") or ""
         if isinstance(raw_message_id, dict):
             raw_message_id = raw_message_id.get("_serialized") or raw_message_id.get("id") or ""
@@ -3913,25 +3824,41 @@ class PanelState:
         media = message.get("media") if isinstance(message.get("media"), dict) else {}
         media_mime = str(media.get("mimetype") or message.get("mimetype") or "").lower()
         is_group = as_bool(message.get("isGroup")) or "@g.us" in chat_id
-        is_status = "status" in event_name or "@broadcast" in chat_id or message_type == "status"
+        is_status = (
+            "status" in event_name or chat_id.endswith(("@broadcast", "@newsletter")) or message_type == "status"
+            or as_bool(message.get("isGroupStatus"))
+        )
         is_media = as_bool(message.get("hasMedia")) or bool(message.get("media")) or message_type in {"image", "video", "audio", "document", "sticker", "ptt", "location", "contact"}
         is_image = is_media and (
             message_type == "image"
             or media_mime.startswith("image/")
             or str(message.get("mimetype") or "").lower().startswith("image/")
         )
-        self._publish_chat_event(
-            session_name, event_name, message, chat_id, message_id, from_me, is_media, message_type
-        )
-        if (
-            isinstance(raw, dict)
-            and event_name in {"message", "message.any"}
-            and not from_me
-            and not is_group
-            and not is_status
-            and chat_id
-        ):
-            self._auto_note_for_incoming(session_name, chat_id, message, metadata)
+        incoming = event_name in {"message", "message.any"} and not from_me and not is_status and bool(chat_id and message_id)
+        display_chat_id = alternate_chat_id if alternate_chat_id.endswith("@c.us") else chat_id
+        incoming_ref = ""
+        publish = not is_status or event_name == "session.status"
+        if incoming and self.chat is not None:
+            try:
+                stamp = message_timestamp(
+                    message.get("timestamp") or message.get("t") or metadata.get("timestamp") or metadata.get("t"),
+                    self.clock(),
+                )
+                publish = self.chat.record_incoming(session_name, chat_id, message_id, stamp, alternate_chat_id)
+                if publish:
+                    incoming_ref = self.chat._incoming_message_key(session_name, chat_id, message_id)
+            except sqlite3.Error:
+                self.log("WARN", "chat.unread", "未读消息记录写入失败", session_name)
+            if not is_group:
+                try:
+                    self._auto_note_for_incoming(session_name, display_chat_id, message, metadata)
+                except sqlite3.Error:
+                    self.log("WARN", "chat.auto_note", "自动备注写入失败", session_name)
+        if publish:
+            self._publish_chat_event(
+                session_name, event_name, message, display_chat_id, message_id, from_me, is_media, message_type,
+                incoming_ref,
+            )
         if not event_name.startswith("message"):
             if event_name == "session.status":
                 stamp = message_timestamp(event.get("timestamp"), self.clock())
@@ -4031,10 +3958,8 @@ class PanelState:
             session_name=session_name,
             per_side=per_side,
         )
-        iptv_token = (self.iptv.policy_token(session_name)
-                      if self.iptv is not None and self.iptv.settings_payload(session_name)["enabled"] else None)
-        if self.iptv is not None:
-            incoming_for_ai = self.iptv.sanitize_context(chat_id, incoming_for_ai, session=session_name)
+        if self.credential_redactor is not None:
+            incoming_for_ai = self.credential_redactor.sanitize_context(chat_id, incoming_for_ai, session=session_name)
         image_content = None
         image_vision_requested = media_kind == "image" and (
             as_bool(settings.get("auto_reply_image_vision", "0")) or glm_vision_profile is not None
@@ -4106,16 +4031,6 @@ class PanelState:
         if mode == "product_image_tool":
             return self._execute_product_image(session_name, chat_id, message_id, original_timestamp,
                 ticket, reply, incoming_for_ai, context, dispatch)
-        if mode == "iptv_trial_tool":
-            return self._execute_iptv_trial(session_name, chat_id, message_id, original_timestamp,
-                ticket, iptv_token, reply, incoming_for_ai, context, dispatch)
-        if iptv_token:
-            intent = classify_trial_intent(incoming_for_ai, context)
-            if intent.get("requested"):
-                self.log("INFO", "iptv.fallback", "AI 未返回工具调用，后端按明确测试请求兜底", session_name)
-                fallback_args = json.dumps({"language": intent.get("language") or infer_trial_language(incoming_for_ai, context)})
-                return self._execute_iptv_trial(session_name, chat_id, message_id, original_timestamp,
-                    ticket, iptv_token, fallback_args, incoming_for_ai, context, dispatch)
         if mode == "order_tool" and self.commerce_config.enabled:
             try:
                 tool_request = json.loads(reply)
@@ -4186,6 +4101,11 @@ class PanelState:
         remote = session_record(remote_sessions, name)
         state = session_state_for(remote_sessions, name)
         settings = self.settings_payload(name)
+        unread = (
+            self.chat.session_unread_summary(name)
+            if self.chat is not None
+            else {"unread_count": 0, "unread_chats": 0, "last_incoming_at": 0}
+        )
         return {
             "name": name,
             "session_name": name,
@@ -4197,6 +4117,7 @@ class PanelState:
             "created_at": metadata["created_at"],
             "updated_at": metadata["updated_at"],
             "avatar_url": f"/api/sessions/{quote(name, safe='')}/avatar",
+            "unread": unread,
             "auto_reply": {
                 "enabled": settings["auto_reply_enabled"],
                 "all_day": settings["auto_reply_all_day"],
@@ -4407,7 +4328,7 @@ class PanelState:
             connection.execute("PRAGMA foreign_keys = ON")
             for table in (
                 "session_settings", "knowledge_base", "conversation_messages", "system_logs",
-                "chat_takeovers", "manual_send_requests", "chat_notes",
+                "chat_takeovers", "manual_send_requests", "chat_notes", "chat_incoming_messages", "chat_incoming_sync",
                 "marketing_contact_states", "marketing_events",
             ):
                 connection.execute(f"DELETE FROM {table} WHERE session_name = ?", (name,))
@@ -4780,6 +4701,7 @@ def multi_session_html_page():
     .sidebar, .card { background:var(--surface); border:1px solid var(--line); border-radius:18px; box-shadow:var(--shadow); }
     .sidebar { align-self:start; overflow:hidden; position:sticky; top:96px; } .side-head { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:18px; border-bottom:1px solid var(--line); } .side-title { font-size:16px; font-weight:760; } .side-count { color:var(--muted); font-size:12px; margin-top:2px; }
     .session-list { padding:8px; max-height:calc(100dvh - 190px); overflow:auto; } .session-item { width:100%; display:block; text-align:left; border:1px solid transparent; border-radius:13px; padding:13px 12px; margin:2px 0; background:transparent; min-height:76px; } .session-item:hover { background:var(--surface-soft); border-color:var(--line); } .session-item.selected { background:var(--accent-soft); border-color:color-mix(in srgb,var(--accent) 28%,transparent); } .session-name-row { display:flex; align-items:center; justify-content:space-between; gap:8px; } .session-display { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:720; } .session-tech { color:var(--muted); font:11px ui-monospace,SFMono-Regular,Consolas,monospace; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .session-meta { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:9px; color:var(--muted); font-size:12px; } .mini-status { display:inline-flex; align-items:center; gap:5px; font-weight:700; } .mini-status.good { color:var(--good); } .mini-status.warn { color:var(--warn); } .mini-status.bad { color:var(--bad); } .mini-status .service-dot { width:6px; height:6px; }
+    .session-unread { display:none; min-width:22px; height:22px; align-items:center; justify-content:center; padding:0 6px; border-radius:999px; background:var(--accent); color:#fff; font-size:11px; font-weight:800; box-shadow:0 0 0 3px var(--surface); } .session-unread.visible { display:inline-flex; } .session-name-row .mini-status { margin-left:auto; }
     .main { min-width:0; } .hero { display:flex; justify-content:space-between; align-items:flex-start; gap:18px; margin:2px 0 20px; } .eyebrow { color:var(--accent); font:700 11px ui-monospace,SFMono-Regular,Consolas,monospace; letter-spacing:.08em; } h1 { margin:7px 0 5px; font-size:clamp(27px,4vw,42px); line-height:1.08; letter-spacing:-.04em; } .hero p { margin:0; color:var(--muted); } .hero-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
     .status-banner { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:var(--surface); margin-bottom:14px; } .status-copy { min-width:0; } .status-label { color:var(--muted); font-size:12px; } .status-value { margin-top:2px; font-size:18px; font-weight:760; } .status-note { color:var(--muted); font-size:12px; margin-top:2px; overflow-wrap:anywhere; } .status-badge { display:inline-flex; align-items:center; gap:7px; padding:7px 11px; border-radius:999px; font-size:13px; font-weight:750; white-space:nowrap; } .status-badge.good { color:var(--good); background:var(--good-soft); } .status-badge.warn { color:var(--warn); background:var(--warn-soft); } .status-badge.bad { color:var(--bad); background:var(--bad-soft); }
     .detail-grid { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr); gap:14px; } .card { padding:20px; } .card + .card { margin-top:14px; } .card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; margin-bottom:17px; } .card-title { font-size:17px; font-weight:760; letter-spacing:-.015em; } .card-note { color:var(--muted); font-size:12px; margin-top:3px; }
@@ -4922,7 +4844,17 @@ def multi_session_html_page():
      function initials(value) { const text = String(value || 'W').trim(); return Array.from(text)[0]?.toUpperCase() || 'W'; }
      function renderIdentityAvatar(item) { const node = $('identityAvatar'); const rawUrl = String(item?.avatar_url || ''); const avatarUrl = rawUrl.startsWith('/api/sessions/') ? rawUrl : ''; const fallback = initials(item?.display_name || item?.name); const currentImage = node.querySelector('img'); const sameUrl = node.dataset.avatarUrl === avatarUrl; const sameFallback = node.dataset.avatarFallback === fallback; if (sameUrl && sameFallback && ((avatarUrl && (currentImage || node.dataset.avatarFailed === '1')) || (!avatarUrl && !currentImage))) return; if (!sameUrl) node.dataset.avatarFailed = ''; node.dataset.avatarUrl = avatarUrl; node.dataset.avatarFallback = fallback; if (!avatarUrl || node.dataset.avatarFailed === '1') { node.replaceChildren(); node.textContent = fallback; return; } if (currentImage?.dataset.avatarUrl === avatarUrl) return; const image = document.createElement('img'); image.alt = ''; image.loading = 'lazy'; image.decoding = 'async'; image.dataset.avatarUrl = avatarUrl; image.src = avatarUrl; image.addEventListener('error', () => { if (node.dataset.avatarUrl !== avatarUrl) return; node.dataset.avatarFailed = '1'; node.replaceChildren(); node.textContent = fallback; }); node.replaceChildren(image); }
     function currentItem() { return (statusData?.sessions || []).find(item => item.name === selected) || null; }
-    function renderSessions() { const items = statusData?.sessions || []; $('sessionCount').textContent = `${items.length} 个会话`; const list = $('sessionList'); const markup = items.length ? items.map(item => `<button class="session-item ${item.name === selected ? 'selected' : ''}" data-session="${esc(item.name)}" type="button"><div class="session-avatar" aria-hidden="true">${esc(initials(item.display_name || item.name))}</div><div class="session-body"><div class="session-name-row"><span class="session-display">${esc(item.display_name || item.name)}</span><span class="mini-status ${stateTone(item.state)}"><span class="service-dot"></span>${esc(stateText(item.state))}</span></div><div class="session-tech">${esc(item.name)}</div><div class="session-meta"><span>${item.auto_reply?.all_day ? '全时段自动回复' : item.auto_reply?.enabled ? '按时段自动回复' : '自动回复关闭'}</span><span>${item.auto_reply?.ai_configured ? 'AI 已配置' : 'AI 未配置'}</span></div></div><svg class="icon" aria-hidden="true"><use href="#ui-chevron"/></svg></button>`).join('') : '<div class="empty">WAHA 尚未返回会话。</div>'; if (list.innerHTML !== markup) list.innerHTML = markup; }
+    function renderSessions() {
+      const items = statusData?.sessions || [];
+      const unreadTotal = items.reduce((sum, item) => sum + Number(item.unread?.unread_count || 0), 0);
+      $('sessionCount').textContent = unreadTotal ? `${items.length} 个会话 · ${unreadTotal} 条未读` : `${items.length} 个会话`;
+      const list = $('sessionList'); const markup = items.length ? items.map(item => {
+        const unread = Number(item.unread?.unread_count || 0);
+        const unreadLabel = unread > 99 ? '99+' : String(unread);
+        return `<button class="session-item ${item.name === selected ? 'selected' : ''}" data-session="${esc(item.name)}" type="button"><div class="session-avatar" aria-hidden="true">${esc(initials(item.display_name || item.name))}</div><div class="session-body"><div class="session-name-row"><span class="session-display">${esc(item.display_name || item.name)}</span><span class="mini-status ${stateTone(item.state)}"><span class="service-dot"></span>${esc(stateText(item.state))}</span><span class="session-unread${unread ? ' visible' : ''}" aria-label="${unread ? unread + ' 条未读消息' : ''}">${unreadLabel}</span></div><div class="session-tech">${esc(item.name)}</div><div class="session-meta"><span>${item.auto_reply?.all_day ? '全时段自动回复' : item.auto_reply?.enabled ? '按时段自动回复' : '自动回复关闭'}</span><span>${item.auto_reply?.ai_configured ? 'AI 已配置' : 'AI 未配置'}</span></div></div><svg class="icon" aria-hidden="true"><use href="#ui-chevron"/></svg></button>`;
+      }).join('') : '<div class="empty">WAHA 尚未返回会话。</div>';
+      if (list.innerHTML !== markup) list.innerHTML = markup;
+    }
     $('sessionList').addEventListener('click', event => { const button = event.target.closest('button[data-session]'); if (button && $('sessionList').contains(button)) selectSession(button.dataset.session); });
      function syncConnectionPresentation() { const item = currentItem(); const connected = ['WORKING','CONNECTED'].includes(item?.state); if (connected) { qrRequestGeneration += 1; releaseQrObjectUrl(); $('qrImageLayer').replaceChildren(); setQrState('connected', '已连接，无需二维码', '当前会话已连接；停止后可重新扫码。'); $('qrButton').disabled = true; return; } if ($('qrWrap').dataset.state === 'connected') setQrState('idle', '二维码待刷新', '点击“刷新二维码”获取当前会话的登录二维码。'); $('qrButton').disabled = $('qrWrap').dataset.state === 'loading'; }
      function renderDetail() { const item = currentItem(); if (!item) { $('pageTitle').textContent = '没有可用会话'; $('pageSubtitle').textContent = '请先新建或让 WAHA 返回一个会话。'; $('deleteButton').disabled = true; syncConnectionPresentation(); return; } $('pageTitle').textContent = item.display_name || item.name; $('pageSubtitle').textContent = '独立管理连接状态、二维码、聊天、日志和自动回复。'; $('currentSessionLabel').textContent = item.display_name || item.name; $('currentSessionTech').textContent = item.name; $('identityName').textContent = item.display_name || item.name; $('identityTech').textContent = 'WAHA / ' + item.name; renderIdentityAvatar(item); badge($('currentBadge'), item.state); badge($('identityBadge'), item.state); $('autoReplySummary').textContent = item.auto_reply?.all_day ? '全时段开启' : item.auto_reply?.enabled ? '按时段开启' : '已关闭'; $('aiSummary').textContent = item.auto_reply?.ai_configured ? '已配置（密钥隐藏）' : '未配置，自动回复不可用'; $('remoteStateSummary').textContent = stateText(item.state); $('updatedSummary').textContent = formatTime(item.updated_at); $('chatLink').href = '/sessions/' + encodeURIComponent(item.name) + '/chats'; $('settingsLink').href = '/settings?session=' + encodeURIComponent(item.name); $('startButton').disabled = ['WORKING','CONNECTED','STARTING','AUTHENTICATING','SCAN_QR_CODE'].includes(item.state); $('stopButton').disabled = item.state === 'STOPPED' || item.state === 'NOT_CREATED'; $('restartButton').disabled = item.state === 'NOT_CREATED'; $('deleteButton').disabled = (statusData?.sessions || []).length <= 1; syncConnectionPresentation(); }
@@ -5021,6 +4953,7 @@ def settings_page():
             <div class="panel-head"><h2>回复规则</h2><div class="section-note">只处理别人发来的私聊文字消息。</div></div>
             <div class="switch"><label class="check-label" for="allDay"><input id="allDay" type="checkbox">全局总开关：全时段自动回复</label><span id="allDayState" class="status-chip off">已关闭</span></div>
             <div class="switch"><label class="check-label" for="enabled"><input id="enabled" type="checkbox">按时间段自动回复</label><span id="enabledState" class="status-chip off">已关闭</span></div>
+            <div class="switch"><label class="check-label" for="autoCustomerNoteEnabled"><input id="autoCustomerNoteEnabled" type="checkbox">自动添加客户备注</label><span id="autoCustomerNoteState" class="status-chip off">已关闭</span></div><div class="section-note">按当前会话设置。识别到客户账号的国家或地区后，生成国家或地区加客户名字的备注，已有备注会保留。</div>
             <h3>每周回复时间段</h3><div class="section-note">开启上面的全局总开关时全天回复；否则仅在启用的时间段内回复。</div><div class="schedule" id="schedule"></div><p class="rule-note">结束时间早于开始时间表示跨天，例如 20:00 → 11:00，覆盖当日晚上及次日凌晨。</p>
             <div class="range-field"><label for="contextPerSide"><span>每一方的历史消息数</span><output id="contextPerSideValue" for="contextPerSide">5</output></label><input id="contextPerSide" type="range" min="5" max="50" step="1" value="5"><div class="section-note" id="contextExplanation">客户 5 条 + 自己 5 条，共最多 10 条历史上下文。</div></div>
              <div class="range-field"><label for="replyDelayScale"><span>自动回复延迟强度</span><output id="replyDelayScaleValue" for="replyDelayScale">100 · 当前默认</output></label><input id="replyDelayScale" type="range" min="0" max="120" step="5" value="100" aria-valuenow="100" aria-valuetext="100% · 当前默认"><div class="section-note" id="replyDelayExplanation">100% 使用当前热对话、冷对话和输入模拟延迟。</div></div>
@@ -5065,23 +4998,6 @@ def settings_page():
               <div class="ai-profile-card"><h3>图像生成模型</h3><div class="profile-grid"><div><label for="profile-image_generation-provider">服务类型</label><select id="profile-image_generation-provider"><option value="glm">GLM</option></select></div><div><label for="profile-image_generation-model">模型名</label><input id="profile-image_generation-model" maxlength="200" placeholder="glm-image"></div></div><label for="profile-image_generation-base-url">服务地址</label><input id="profile-image_generation-base-url" type="url" placeholder="https://open.bigmodel.cn/api/paas/v4"><label for="profile-image_generation-key">API Key</label><input id="profile-image_generation-key" type="password" autocomplete="new-password" placeholder="留空保持当前 Key"><label class="check-label" for="profile-image_generation-clear"><input id="profile-image_generation-clear" type="checkbox">清除该能力的 API Key</label><div class="profile-actions"><button type="button" data-test-ai="image_generation">检查图像生成配置</button><span class="profile-status" id="profile-image_generation-status">不会实际生成图片。</span></div></div>
             </div>
           </div>
-          <div class="panel" id="iptvPanel" hidden>
-            <div class="panel-head"><h2>IPTV 自动试用</h2><div class="section-note">客户明确申请后开通 M3U 测试账号。每个聊天窗口仅限一次，有效期间复用当前窗口账号，过期后不再开通。</div></div>
-            <label class="check-label" for="iptvEnabled"><input id="iptvEnabled" type="checkbox">为当前会话启用自动开通</label>
-            <label for="iptvKey">供应商 API 密钥</label><input id="iptvKey" type="password" autocomplete="new-password" placeholder="留空保持已保存密钥">
-            <div class="section-note" id="iptvKeyState">正在读取配置...</div>
-            <label class="check-label" for="clearIptvKey"><input id="clearIptvKey" type="checkbox">清除供应商密钥</label>
-            <label for="iptvPlaybackServer">播放服务器地址</label><input id="iptvPlaybackServer" type="url" maxlength="512" placeholder="https://playback.example" aria-describedby="iptvPlaybackHelp">
-            <div class="section-note" id="iptvPlaybackHelp">仅在供应商返回的播放链接缺少域名时补全。填写公开的 HTTP(S) 服务器地址，可包含端口；留空关闭补全。</div>
-            <label for="iptvPack">频道范围</label><input id="iptvPack" type="text" maxlength="12" value="all" placeholder="all 或套餐编号">
-            <div class="section-note">all 包含全部可用频道。频道范围与开关按当前 WhatsApp 会话保存。</div>
-            <label for="iptvDailyLimit">每日自动开通上限</label><input id="iptvDailyLimit" type="number" min="1" max="1000" step="1" value="20">
-            <label class="check-label" for="iptvDurationConfirmed"><input id="iptvDurationConfirmed" type="checkbox">已确认供应商 Demo 设置为 12 小时</label>
-            <div class="section-note">密钥、播放服务器、每日额度和试用时长确认在各会话间共享。先保存设置，再检查接口。</div>
-            <div class="actions"><button id="checkIptv" type="button">检查供应商接口</button><button id="refreshIptvRecords" type="button">刷新开通记录</button></div>
-            <div id="iptvNotice" class="notice" role="status" aria-live="polite"></div>
-            <h3>最近开通记录</h3><div id="iptvRecords" class="knowledge-list"><div class="muted">暂无开通记录</div></div>
-          </div>
           <div class="panel"><h2>保存设置</h2><div class="section-note">关闭总开关或不在时间段内时不会回复；未配置完整 AI 模型或返回无效内容时不发送。</div><div class="actions"><button class="primary" type="submit" id="saveButton">保存全部设置</button></div><div id="settingsNotice" class="notice" role="status" aria-live="polite"></div></div>
         </section>
       </form>
@@ -5092,43 +5008,9 @@ def settings_page():
     const sessionName = new URLSearchParams(location.search).get('session') || 'default';
     const sessionQuery = '?session=' + encodeURIComponent(sessionName);
     let csrfToken = '';
-    let iptvAvailable = false;
     let loadedReplyDelayScale = 100;
     let loadedHumanTakeoverResumeDelay = '5h';
     const humanTakeoverResumeOptions = [{code:'10m',label:'10 分钟'},{code:'30m',label:'30 分钟'},{code:'1h',label:'1 小时'},{code:'5h',label:'5 小时'}];
-    function renderIptvSettings(data) {
-      iptvAvailable = Boolean(data); $('iptvPanel').hidden = !iptvAvailable; if (!data) return;
-      $('iptvEnabled').checked = Boolean(data.enabled); $('iptvPack').value = data.pack || 'all';
-      $('iptvPlaybackServer').value = data.playback_server || '';
-      $('iptvDailyLimit').value = String(data.daily_limit ?? 20); $('iptvDurationConfirmed').checked = Boolean(data.duration_confirmed);
-      $('iptvKeyState').textContent = data.api_key_configured ? '密钥：已配置（隐藏）' : '密钥：未配置';
-    }
-    function collectIptvSettings() {
-      return {enabled:$('iptvEnabled').checked,pack:$('iptvPack').value.trim(),playback_server:$('iptvPlaybackServer').value.trim(),daily_limit:Number($('iptvDailyLimit').value),duration_confirmed:$('iptvDurationConfirmed').checked,api_key:$('iptvKey').value,clear_api_key:$('clearIptvKey').checked};
-    }
-    async function loadIptvRecords() {
-      if (!iptvAvailable) return;
-      try {
-        const response = await fetch('/api/iptv/trials' + sessionQuery, {cache:'no-store'}), data = await response.json();
-        if (!response.ok) throw new Error(data.message || '读取记录失败');
-        const labels = {creating:'正在开通',created:'已创建，待发送',sent:'已发送',unknown:'结果待核对',failed:'开通失败',cancelled:'已取消'};
-        $('iptvRecords').innerHTML = (data.items || []).map(item => {
-          const status = item.expires_at && item.expires_at * 1000 < Date.now() && ['created','sent'].includes(item.state) ? '已到期' : (labels[item.state] || '待核对');
-          const when = new Date(item.created_at * 1000).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai',hour12:false});
-          return '<div class="knowledge-item"><div><div class="knowledge-name">' + esc(status) + '</div><div class="knowledge-meta">' + esc(when) + ' · ' + esc(String(item.id || '').slice(0,10)) + '</div></div></div>';
-        }).join('') || '<div class="muted">暂无开通记录</div>';
-      } catch (error) { if (error.name !== 'AbortError') $('iptvRecords').textContent = '记录暂不可用，请稍后刷新'; }
-    }
-    async function checkIptv() {
-      const button = $('checkIptv'); button.disabled = true; $('iptvNotice').textContent = '正在检查已保存的供应商配置...';
-      try {
-        const response = await mutateFetch('/api/iptv/check' + sessionQuery, {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}), data = await response.json();
-        if (!response.ok) throw new Error(data.message || '接口检查失败');
-        $('iptvNotice').className = 'notice success'; $('iptvNotice').textContent = '账号验证成功；' + (data.packages?.length ? '有 ' + data.packages.length + ' 个自定义套餐' : '没有自定义套餐，可使用 all 全部频道');
-      } catch (error) { $('iptvNotice').className = 'notice'; $('iptvNotice').textContent = error.message; }
-      finally { button.disabled = false; }
-    }
-
     const days = [['mon','周一'],['tue','周二'],['wed','周三'],['thu','周四'],['fri','周五'],['sat','周六'],['sun','周日']];
     const mediaTypeNames = ['image','video','audio','file'];
     document.getElementById('backLink').href = '/?session=' + encodeURIComponent(sessionName);
@@ -5136,12 +5018,12 @@ def settings_page():
     function renderSchedule(windows) { $('schedule').innerHTML = days.map(([key,label]) => { const item = (windows[key] || [])[0] || {start:'09:00',end:'18:00'}; const active = Boolean((windows[key] || []).length); return `<div class="day-row"><label for="${key}Enabled">${label}</label><input id="${key}Enabled" type="checkbox" ${active ? 'checked' : ''} aria-label="启用${label}"><input id="${key}Start" type="time" value="${esc(item.start)}" ${active ? '' : 'disabled'} aria-label="${label}开始时间"><input id="${key}End" type="time" value="${esc(item.end)}" ${active ? '' : 'disabled'} aria-label="${label}结束时间"></div>`; }).join(''); days.forEach(([key]) => $(key+'Enabled').addEventListener('change', () => { const on = $(key+'Enabled').checked; $(key+'Start').disabled = !on; $(key+'End').disabled = !on; })); }
     function collectWindows() { const result = {}; days.forEach(([key]) => { if ($(key+'Enabled').checked) result[key] = [{start:$(key+'Start').value,end:$(key+'End').value}]; }); return result; }
     function renderContextCount() { const count = Math.max(5, Math.min(50, Number($('contextPerSide').value) || 5)); $('contextPerSide').value = String(count); $('contextPerSideValue').textContent = String(count); $('contextExplanation').textContent = `客户 ${count} 条 + 自己 ${count} 条，共最多 ${count * 2} 条历史上下文。`; }
-    function renderReplyDelayScale(value) { const scale = Math.max(0, Math.min(120, Number(value) || 0)); $('replyDelayScale').value = String(scale); $('replyDelayScaleValue').textContent = String(scale) + (scale === 100 ? ' · 当前默认' : ' · 延迟强度'); $('replyDelayScale').setAttribute('aria-valuenow', String(scale)); $('replyDelayScale').setAttribute('aria-valuetext', String(scale) + (scale === 100 ? '% · 当前默认' : '% · 延迟强度')); $('replyDelayExplanation').textContent = scale === 0 ? '0% 不等待，适合测试；不会改变人工发送和 IPTV 试用流程。' : String(scale) + '% 按比例缩放热对话、冷对话和输入模拟延迟。'; }
+    function renderReplyDelayScale(value) { const scale = Math.max(0, Math.min(120, Number(value) || 0)); $('replyDelayScale').value = String(scale); $('replyDelayScaleValue').textContent = String(scale) + (scale === 100 ? ' · 当前默认' : ' · 延迟强度'); $('replyDelayScale').setAttribute('aria-valuenow', String(scale)); $('replyDelayScale').setAttribute('aria-valuetext', String(scale) + (scale === 100 ? '% · 当前默认' : '% · 延迟强度')); $('replyDelayExplanation').textContent = scale === 0 ? '0% 不等待，适合测试。' : String(scale) + '% 按比例缩放热对话、冷对话和输入模拟延迟。'; }
     function renderHumanTakeoverResumeDelay(code) { const index = Math.max(0, humanTakeoverResumeOptions.findIndex(item => item.code === code)); const option = humanTakeoverResumeOptions[index] || humanTakeoverResumeOptions[3]; $('humanTakeoverResumeDelay').value = String(index); $('humanTakeoverResumeDelayValue').textContent = option.label; $('humanTakeoverResumeDelay').setAttribute('aria-valuenow', String(index)); $('humanTakeoverResumeDelay').setAttribute('aria-valuetext', option.label); $('humanTakeoverResumeDelayExplanation').textContent = '人工接管或成功发送人工消息后，' + option.label + '自动恢复 AI 回复。'; return option.code; }
     function humanTakeoverResumeDelayCode() { const index = Math.max(0, Math.min(humanTakeoverResumeOptions.length - 1, Number($('humanTakeoverResumeDelay').value) || 0)); return humanTakeoverResumeOptions[index].code; }
     function collectMediaTypes() { return Object.fromEntries(mediaTypeNames.map((name) => [name, $('autoReplyMedia_' + name).checked])); }
     function setChip(id, checked) { $(id).textContent = checked ? '已开启' : '已关闭'; $(id).className = 'status-chip' + (checked ? '' : ' off'); }
-    function setEnabledState() { setChip('enabledState', $('enabled').checked); setChip('allDayState', $('allDay').checked); setChip('customerMemoryState', $('customerMemoryEnabled').checked); setChip('autoReplyImageVisionState', $('autoReplyImageVision').checked); setChip('marketingEnabledState', $('marketingEnabled').checked); if (!$('marketingEnabled').checked) $('marketingEnabledState').textContent = '已暂停'; }
+    function setEnabledState() { setChip('autoCustomerNoteState', $('autoCustomerNoteEnabled').checked); setChip('enabledState', $('enabled').checked); setChip('allDayState', $('allDay').checked); setChip('customerMemoryState', $('customerMemoryEnabled').checked); setChip('autoReplyImageVisionState', $('autoReplyImageVision').checked); setChip('marketingEnabledState', $('marketingEnabled').checked); if (!$('marketingEnabled').checked) $('marketingEnabledState').textContent = '已暂停'; }
     const profileCapabilities = ['language','vision_understanding','vision_reasoning','image_generation'];
     function renderAiProfiles(data) { const profiles = data && data.profiles ? data.profiles : {}; profileCapabilities.forEach(capability => { const item = profiles[capability] || {}; const provider = $('profile-'+capability+'-provider'); const baseUrl = $('profile-'+capability+'-base-url'); const model = $('profile-'+capability+'-model'); const reasoning = $('profile-'+capability+'-reasoning'); const status = $('profile-'+capability+'-status'); if (provider) provider.value = item.provider || 'glm'; if (baseUrl) baseUrl.value = item.base_url || ''; if (model) model.value = item.model || ''; if (reasoning) reasoning.value = item.reasoning_mode || 'disabled'; if (status && item.api_key_configured) status.textContent = 'API Key 已配置（隐藏）'; }); }
     function collectAiProfiles() { const profiles = {}; profileCapabilities.forEach(capability => { profiles[capability] = {provider:$('profile-'+capability+'-provider').value,base_url:$('profile-'+capability+'-base-url').value.trim(),model:$('profile-'+capability+'-model').value.trim(),api_key:$('profile-'+capability+'-key').value,clear_api_key:$('profile-'+capability+'-clear').checked,reasoning_mode:$('profile-'+capability+'-reasoning')?.value || 'disabled'}; }); return {profiles}; }
@@ -5150,14 +5032,14 @@ def settings_page():
     async function ensureCsrf() { if (csrfToken) return csrfToken; const response = await fetch('/api/security/csrf', {cache:'no-store', credentials:'same-origin'}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '安全校验不可用'); csrfToken = data.csrf_token || ''; return csrfToken; }
     async function mutateFetch(url, options={}) { const headers = new Headers(options.headers || {}); try { await ensureCsrf(); } catch (_) {} if (csrfToken) headers.set('X-CSRF-Token', csrfToken); return fetch(url, {...options, headers, credentials:'same-origin', cache:'no-store'}); }
     async function saveTheme(theme) { applyTheme(theme); try { const response = await mutateFetch('/api/settings' + sessionQuery, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({theme})}); if (!response.ok) { const data = await response.json(); throw new Error(data.message || '主题保存失败'); } } catch (error) { $('settingsNotice').textContent = error.message; } }
-    async function loadSettings() { const response = await fetch('/api/settings' + sessionQuery, {cache:'no-store'}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '读取设置失败'); $('enabled').checked = data.auto_reply_enabled; $('allDay').checked = data.auto_reply_all_day; $('customerMemoryEnabled').checked = Boolean(data.customer_memory_enabled); $('autoReplyImageVision').checked = Boolean(data.auto_reply_image_vision); $('marketingEnabled').checked = Boolean(data.ai_marketing_enabled); $('marketingIdleDays').value = String(data.ai_marketing_idle_days ?? 7); $('marketingDailyLimit').value = String(data.ai_marketing_daily_limit ?? 20); $('marketingScanInterval').value = String(data.ai_marketing_scan_interval_minutes ?? 15); $('marketingCooldownDays').value = String(data.ai_marketing_cooldown_days ?? 30); $('marketingPrompt').value = data.ai_marketing_prompt || ''; setEnabledState(); renderSchedule(data.weekly_reply_windows); $('contextPerSide').value = String(data.auto_reply_context_per_side ?? 5); renderContextCount(); loadedReplyDelayScale = Math.max(0, Math.min(120, Number(data.auto_reply_delay_scale ?? 100) || 100)); renderReplyDelayScale(loadedReplyDelayScale); loadedHumanTakeoverResumeDelay = String(data.human_takeover_resume_delay || '5h'); renderHumanTakeoverResumeDelay(loadedHumanTakeoverResumeDelay); for (const name of mediaTypeNames) $('autoReplyMedia_' + name).checked = Boolean(data.auto_reply_media_types?.[name]); $('persona').value = data.persona || ''; $('systemPrompt').value = data.system_prompt || ''; $('aiBaseUrl').value = data.ai_base_url || ''; $('aiModel').value = data.ai_model || ''; $('keyState').textContent = data.ai_api_key_configured ? 'APIKey：已配置（隐藏）' : 'APIKey：未配置'; renderAiProfiles(data.ai_profiles); applyTheme(data.theme); renderIptvSettings(data.iptv); loadIptvRecords(); }
-    async function saveSettings(event) { event.preventDefault(); const button = $('saveButton'); button.disabled = true; $('settingsNotice').textContent = ''; renderContextCount(); const previousReplyDelayScale = loadedReplyDelayScale; const previousHumanTakeoverResumeDelay = loadedHumanTakeoverResumeDelay; try { const body = {auto_reply_enabled:$('enabled').checked,auto_reply_all_day:$('allDay').checked,customer_memory_enabled:$('customerMemoryEnabled').checked,auto_reply_image_vision:$('autoReplyImageVision').checked,ai_marketing_enabled:$('marketingEnabled').checked,ai_marketing_idle_days:Number($('marketingIdleDays').value),ai_marketing_daily_limit:Number($('marketingDailyLimit').value),ai_marketing_scan_interval_minutes:Number($('marketingScanInterval').value),ai_marketing_cooldown_days:Number($('marketingCooldownDays').value),ai_marketing_prompt:$('marketingPrompt').value,weekly_reply_windows:collectWindows(),auto_reply_context_per_side:Number($('contextPerSide').value),auto_reply_delay_scale:Number($('replyDelayScale').value),human_takeover_resume_delay:humanTakeoverResumeDelayCode(),auto_reply_media_types:collectMediaTypes(),persona:$('persona').value,system_prompt:$('systemPrompt').value,ai_base_url:$('aiBaseUrl').value,ai_model:$('aiModel').value,ai_api_key:$('aiKey').value,clear_ai_api_key:$('clearKey').checked,ai_profiles:collectAiProfiles(),theme:$('themeSelect').value}; if (iptvAvailable) body.iptv = collectIptvSettings(); const response = await mutateFetch('/api/settings' + sessionQuery, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '保存失败'); loadedReplyDelayScale = Math.max(0, Math.min(120, Number(data.auto_reply_delay_scale ?? body.auto_reply_delay_scale) || 100)); renderReplyDelayScale(loadedReplyDelayScale); loadedHumanTakeoverResumeDelay = String(data.human_takeover_resume_delay || body.human_takeover_resume_delay); renderHumanTakeoverResumeDelay(loadedHumanTakeoverResumeDelay); $('aiKey').value = ''; $('clearKey').checked = false; $('iptvKey').value = ''; $('clearIptvKey').checked = false; renderIptvSettings(data.iptv); renderAiProfiles(data.ai_profiles); loadIptvRecords(); $('keyState').textContent = data.ai_api_key_configured ? 'APIKey：已配置（隐藏）' : 'APIKey：未配置'; $('marketingEnabled').checked = Boolean(data.ai_marketing_enabled); $('marketingIdleDays').value = String(data.ai_marketing_idle_days ?? body.ai_marketing_idle_days); $('marketingDailyLimit').value = String(data.ai_marketing_daily_limit ?? body.ai_marketing_daily_limit); $('marketingScanInterval').value = String(data.ai_marketing_scan_interval_minutes ?? body.ai_marketing_scan_interval_minutes); $('marketingCooldownDays').value = String(data.ai_marketing_cooldown_days ?? body.ai_marketing_cooldown_days); $('marketingPrompt').value = data.ai_marketing_prompt || ''; setEnabledState(); $('settingsNotice').className = 'notice success'; $('settingsNotice').textContent = '设置已保存'; delete document.body.dataset.dirty; } catch (error) { loadedReplyDelayScale = previousReplyDelayScale; renderReplyDelayScale(previousReplyDelayScale); loadedHumanTakeoverResumeDelay = previousHumanTakeoverResumeDelay; renderHumanTakeoverResumeDelay(previousHumanTakeoverResumeDelay); $('settingsNotice').className = 'notice'; $('settingsNotice').textContent = error.message; } finally { button.disabled = false; } }
+    async function loadSettings() { const response = await fetch('/api/settings' + sessionQuery, {cache:'no-store'}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '读取设置失败'); $('enabled').checked = data.auto_reply_enabled; $('allDay').checked = data.auto_reply_all_day; $('autoCustomerNoteEnabled').checked = Boolean(data.auto_customer_note_enabled); $('customerMemoryEnabled').checked = Boolean(data.customer_memory_enabled); $('autoReplyImageVision').checked = Boolean(data.auto_reply_image_vision); $('marketingEnabled').checked = Boolean(data.ai_marketing_enabled); $('marketingIdleDays').value = String(data.ai_marketing_idle_days ?? 7); $('marketingDailyLimit').value = String(data.ai_marketing_daily_limit ?? 20); $('marketingScanInterval').value = String(data.ai_marketing_scan_interval_minutes ?? 15); $('marketingCooldownDays').value = String(data.ai_marketing_cooldown_days ?? 30); $('marketingPrompt').value = data.ai_marketing_prompt || ''; setEnabledState(); renderSchedule(data.weekly_reply_windows); $('contextPerSide').value = String(data.auto_reply_context_per_side ?? 5); renderContextCount(); loadedReplyDelayScale = Math.max(0, Math.min(120, Number(data.auto_reply_delay_scale ?? 100) || 100)); renderReplyDelayScale(loadedReplyDelayScale); loadedHumanTakeoverResumeDelay = String(data.human_takeover_resume_delay || '5h'); renderHumanTakeoverResumeDelay(loadedHumanTakeoverResumeDelay); for (const name of mediaTypeNames) $('autoReplyMedia_' + name).checked = Boolean(data.auto_reply_media_types?.[name]); $('persona').value = data.persona || ''; $('systemPrompt').value = data.system_prompt || ''; $('aiBaseUrl').value = data.ai_base_url || ''; $('aiModel').value = data.ai_model || ''; $('keyState').textContent = data.ai_api_key_configured ? 'APIKey：已配置（隐藏）' : 'APIKey：未配置'; renderAiProfiles(data.ai_profiles); applyTheme(data.theme); }
+    async function saveSettings(event) { event.preventDefault(); const button = $('saveButton'); button.disabled = true; $('settingsNotice').textContent = ''; renderContextCount(); const previousReplyDelayScale = loadedReplyDelayScale; const previousHumanTakeoverResumeDelay = loadedHumanTakeoverResumeDelay; try { const body = {auto_reply_enabled:$('enabled').checked,auto_reply_all_day:$('allDay').checked,auto_customer_note_enabled:$('autoCustomerNoteEnabled').checked,customer_memory_enabled:$('customerMemoryEnabled').checked,auto_reply_image_vision:$('autoReplyImageVision').checked,ai_marketing_enabled:$('marketingEnabled').checked,ai_marketing_idle_days:Number($('marketingIdleDays').value),ai_marketing_daily_limit:Number($('marketingDailyLimit').value),ai_marketing_scan_interval_minutes:Number($('marketingScanInterval').value),ai_marketing_cooldown_days:Number($('marketingCooldownDays').value),ai_marketing_prompt:$('marketingPrompt').value,weekly_reply_windows:collectWindows(),auto_reply_context_per_side:Number($('contextPerSide').value),auto_reply_delay_scale:Number($('replyDelayScale').value),human_takeover_resume_delay:humanTakeoverResumeDelayCode(),auto_reply_media_types:collectMediaTypes(),persona:$('persona').value,system_prompt:$('systemPrompt').value,ai_base_url:$('aiBaseUrl').value,ai_model:$('aiModel').value,ai_api_key:$('aiKey').value,clear_ai_api_key:$('clearKey').checked,ai_profiles:collectAiProfiles(),theme:$('themeSelect').value}; const response = await mutateFetch('/api/settings' + sessionQuery, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '保存失败'); loadedReplyDelayScale = Math.max(0, Math.min(120, Number(data.auto_reply_delay_scale ?? body.auto_reply_delay_scale) || 100)); renderReplyDelayScale(loadedReplyDelayScale); loadedHumanTakeoverResumeDelay = String(data.human_takeover_resume_delay || body.human_takeover_resume_delay); renderHumanTakeoverResumeDelay(loadedHumanTakeoverResumeDelay); $('aiKey').value = ''; $('clearKey').checked = false; renderAiProfiles(data.ai_profiles); $('keyState').textContent = data.ai_api_key_configured ? 'APIKey：已配置（隐藏）' : 'APIKey：未配置'; $('marketingEnabled').checked = Boolean(data.ai_marketing_enabled); $('marketingIdleDays').value = String(data.ai_marketing_idle_days ?? body.ai_marketing_idle_days); $('marketingDailyLimit').value = String(data.ai_marketing_daily_limit ?? body.ai_marketing_daily_limit); $('marketingScanInterval').value = String(data.ai_marketing_scan_interval_minutes ?? body.ai_marketing_scan_interval_minutes); $('marketingCooldownDays').value = String(data.ai_marketing_cooldown_days ?? body.ai_marketing_cooldown_days); $('marketingPrompt').value = data.ai_marketing_prompt || ''; setEnabledState(); $('settingsNotice').className = 'notice success'; $('settingsNotice').textContent = '设置已保存'; delete document.body.dataset.dirty; } catch (error) { loadedReplyDelayScale = previousReplyDelayScale; renderReplyDelayScale(previousReplyDelayScale); loadedHumanTakeoverResumeDelay = previousHumanTakeoverResumeDelay; renderHumanTakeoverResumeDelay(previousHumanTakeoverResumeDelay); $('settingsNotice').className = 'notice'; $('settingsNotice').textContent = error.message; } finally { button.disabled = false; } }
     async function addKnowledge(name, content) { $('knowledgeNotice').textContent = ''; const response = await mutateFetch('/api/knowledge' + sessionQuery, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({file_name:name,content})}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '资料保存失败'); $('knowledgeText').value = ''; await loadKnowledge(); }
     async function loadKnowledge() { const response = await fetch('/api/knowledge' + sessionQuery, {cache:'no-store'}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '资料读取失败'); $('knowledgeList').innerHTML = data.items.length ? data.items.map(item => `<div class="knowledge-item"><div><div class="knowledge-name">${esc(item.file_name)}</div><div class="knowledge-meta">${item.characters} 字符 · ${new Date(item.created_at * 1000).toLocaleString()}</div></div><div class="knowledge-actions"><button type="button" data-view="${item.id}">查看</button><button type="button" class="danger" data-delete="${item.id}">删除</button></div></div>`).join('') : '<div class="muted">暂无资料</div>'; document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => viewKnowledge(button.dataset.view))); document.querySelectorAll('[data-delete]').forEach(button => button.addEventListener('click', () => deleteKnowledge(button.dataset.delete))); }
     async function viewKnowledge(id) { const response = await fetch('/api/knowledge/' + id + sessionQuery, {cache:'no-store'}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '资料读取失败'); $('knowledgePreview').hidden = false; $('knowledgePreview').textContent = data.content; }
     async function deleteKnowledge(id) { if (!window.confirm('确认删除这份资料？')) return; const response = await mutateFetch('/api/knowledge/' + id + sessionQuery, {method:'DELETE'}); const data = await response.json(); if (!response.ok) throw new Error(data.message || '删除失败'); $('knowledgePreview').hidden = true; await loadKnowledge(); }
     $('contextPerSide').addEventListener('input', renderContextCount); $('replyDelayScale').addEventListener('input', (event) => renderReplyDelayScale(event.target.value)); $('humanTakeoverResumeDelay').addEventListener('input', (event) => { loadedHumanTakeoverResumeDelay = renderHumanTakeoverResumeDelay(humanTakeoverResumeOptions[Number(event.target.value)]?.code || '5h'); }); renderContextCount(); renderReplyDelayScale(loadedReplyDelayScale); renderHumanTakeoverResumeDelay(loadedHumanTakeoverResumeDelay);
-    const storedTheme = localStorage.getItem('waha-panel-theme'); if (storedTheme) applyTheme(storedTheme); $('themeSelect').addEventListener('change', (event) => saveTheme(event.target.value)); $('enabled').addEventListener('change', setEnabledState); $('allDay').addEventListener('change', setEnabledState); $('customerMemoryEnabled').addEventListener('change', setEnabledState); $('autoReplyImageVision').addEventListener('change', setEnabledState); $('marketingEnabled').addEventListener('change', setEnabledState); $('settingsForm').addEventListener('submit', saveSettings); document.querySelectorAll('[data-test-ai]').forEach(button => button.addEventListener('click', () => testAiProfile(button.dataset.testAi))); $('checkIptv').addEventListener('click', checkIptv); $('refreshIptvRecords').addEventListener('click', loadIptvRecords); $('addKnowledge').addEventListener('click', async () => { try { await addKnowledge($('knowledgeName').value || '粘贴文字', $('knowledgeText').value); } catch (error) { $('knowledgeNotice').textContent = error.message; } }); $('knowledgeFile').addEventListener('change', () => { const file = $('knowledgeFile').files[0]; if (!file) return; if (!/[.]txt$|[.]md$/i.test(file.name)) { $('knowledgeNotice').textContent = '仅支持 .txt 或 .md 文件'; return; } const reader = new FileReader(); reader.onload = async () => { try { await addKnowledge(file.name, reader.result); $('knowledgeFile').value = ''; } catch (error) { $('knowledgeNotice').textContent = error.message; } }; reader.readAsText(file); });
+    const storedTheme = localStorage.getItem('waha-panel-theme'); if (storedTheme) applyTheme(storedTheme); $('themeSelect').addEventListener('change', (event) => saveTheme(event.target.value)); $('enabled').addEventListener('change', setEnabledState); $('allDay').addEventListener('change', setEnabledState); $('autoCustomerNoteEnabled').addEventListener('change', setEnabledState); $('customerMemoryEnabled').addEventListener('change', setEnabledState); $('autoReplyImageVision').addEventListener('change', setEnabledState); $('marketingEnabled').addEventListener('change', setEnabledState); $('settingsForm').addEventListener('submit', saveSettings); document.querySelectorAll('[data-test-ai]').forEach(button => button.addEventListener('click', () => testAiProfile(button.dataset.testAi))); $('addKnowledge').addEventListener('click', async () => { try { await addKnowledge($('knowledgeName').value || '粘贴文字', $('knowledgeText').value); } catch (error) { $('knowledgeNotice').textContent = error.message; } }); $('knowledgeFile').addEventListener('change', () => { const file = $('knowledgeFile').files[0]; if (!file) return; if (!/[.]txt$|[.]md$/i.test(file.name)) { $('knowledgeNotice').textContent = '仅支持 .txt 或 .md 文件'; return; } const reader = new FileReader(); reader.onload = async () => { try { await addKnowledge(file.name, reader.result); $('knowledgeFile').value = ''; } catch (error) { $('knowledgeNotice').textContent = error.message; } }; reader.readAsText(file); });
     loadSettings().catch(error => { $('settingsNotice').textContent = error.message; }); loadKnowledge().catch(error => { $('knowledgeNotice').textContent = error.message; });
   </script>
 </body>
@@ -5437,11 +5319,10 @@ class PanelHandler(BaseHTTPRequestHandler):
         name = normalize_session_name(decoded)
         action = "/".join(parts[1:])
         allowed = {
-            "overview", "messages", "media", "avatar", "events",
+            "overview", "messages", "media", "avatar", "events", "read",
             "send-text", "send-image", "takeover", "resume-ai", "note",
             "follow-ups", "labels", "summary", "memory", "memory/rebuild", "notes/normalize",
             "machine-translations", "machine-translations/cache",
-            "iptv/manual-card",
             "vision", "generate-image", "generated-image", "send-generated-image",
         }
         if action not in allowed and not (
@@ -5482,6 +5363,37 @@ class PanelHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return False
 
+    def send_global_events(self):
+        self.require_admin_auth()
+        chat = self.require_chat_service()
+        query = parse_qs(urlparse(self.path).query)
+        after = self.headers.get("Last-Event-ID") or query.get("after", ["0"])[0]
+        timeout = query.get("timeout", ["25"])[0]
+        latest, events = chat.broker.wait_all(
+            int(after or 0), min(25, max(0, float(timeout)))
+        )
+        chunks = []
+        for item in events:
+            chunks.append(
+                f"id: {item['global_event_id']}\nevent: message\ndata: "
+                + json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                + "\n\n"
+            )
+        if not chunks:
+            chunks.append(
+                f"id: {latest}\nevent: heartbeat\ndata: "
+                + json.dumps({"global_event_id": latest}, separators=(",", ":"))
+                + "\n\n"
+            )
+        body = "".join(chunks).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.write_event_stream_body(body)
+
     def send_chat_get(self, route):
         self.require_admin_auth()
         chat = self.require_chat_service()
@@ -5514,7 +5426,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             self.send_json(memory.get(name, chat_id))
             return
         if action == "overview":
-            self.send_json(chat.overview(
+            self.send_json(self.state.chat_overview(
                 name,
                 query.get("limit", [30])[0],
                 query.get("offset", [0])[0],
@@ -5593,66 +5505,9 @@ class PanelHandler(BaseHTTPRequestHandler):
         chat = self.require_chat_service()
         name, action = self.chat_route(route)
         self.require_waha_session(name, connected=action in {"send-text", "send-image"})
-        if action == "iptv/manual-card":
-            self.require_waha_session(name, connected=True)
-            if self.state.iptv is None:
-                raise ChatServiceError("IPTV 功能需要面板数据加密配置", "IPTV_UNAVAILABLE")
+        if action == "read":
             payload = self.read_api_json()
-            chat_ref = str(payload.get("chat_ref") or "")
-            request_id = str(payload.get("client_request_id") or "").strip()
-            if not chat_ref or not request_id or len(request_id) > 200:
-                raise ValueError("缺少聊天引用或请求编号")
-            chat_id = chat._decode_chat(name, chat_ref)
-            language = payload.get("language", "auto")
-            if language == "auto":
-                history = []
-                try:
-                    history.extend(self.state._context_rows(name, chat_id, "inbound", 20, None))
-                except Exception:
-                    pass
-                try:
-                    history.extend(chat.history_for_id(name, chat_id, 20))
-                except Exception:
-                    pass
-                if history:
-                    language = infer_customer_language_from_history(history)
-                else:
-                    try:
-                        language = infer_customer_language_from_history(
-                            self.state._conversation_context(chat_id, session_name=name)
-                        )
-                    except Exception:
-                        language = "en"
-            card = self.state.iptv.create_manual_card(
-                name,
-                chat_id,
-                request_id,
-                payload.get("subscription"),
-                request_id,
-                language,
-            )
-            with self.state.iptv.delivery_attempt("manual", card["id"]):
-                if self.state.iptv.delivery_state("manual", card["id"]) == "sent":
-                    self.state.record_iptv_manual_delivery_success(name, chat_id, card)
-                    self.send_json({"status": "sent", "card_id": card["id"]})
-                    return
-                try:
-                    self.state._send_text(
-                        name,
-                        chat_id,
-                        self.state.iptv.reply_text(card, card.get("language", "en")),
-                        origin="iptv_manual",
-                    )
-                except Exception:
-                    self.state.iptv.mark_manual_delivery(card["id"], False, name, chat_id, card.get("language", "en"))
-                    self.state.log("ERROR", "iptv.manual_send_failed", "手动卡密发送失败，已安排重发", name)
-                    self.send_json({"status": "send_retrying", "card_id": card["id"]}, HTTPStatus.ACCEPTED)
-                    return
-                self.state.iptv.mark_manual_delivery(card["id"], True)
-                self.state.record_iptv_manual_delivery_success(name, chat_id, card)
-                chat.broker.publish(name, {"type": "refresh", "reason": action})
-                self.state.log("INFO", "iptv.manual_sent", "已发送手动 IPTV 卡密", name)
-                self.send_json({"status": "sent", "card_id": card["id"]})
+            self.send_json(chat.mark_read(name, payload.get("chat_ref"), payload.get("read_through")))
             return
         if action == "labels":
             self.send_chat_labels_write(route, "POST")
@@ -6989,6 +6844,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self.send_json({"csrf_token": self.state.csrf_token})
             elif route.startswith("/api/chat/sessions/"):
                 self.send_chat_get(route)
+            elif route == "/api/events":
+                self.send_global_events()
             elif route == "/api/admin/users" or route.startswith("/api/admin/users/"):
                 self.send_admin_users_get(route)
             elif route == "/api/updates/check":
@@ -7033,16 +6890,6 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif route == "/api/iptv/trials":
-                self.require_admin_auth()
-                query = parse_qs(urlparse(self.path).query)
-                name = query.get("session", [DEFAULT_SESSION_NAME])[0]
-                try:
-                    self.require_waha_session(name)
-                except ChatAccessError:
-                    self.send_json({"message": "无权查看该会话"}, HTTPStatus.FORBIDDEN)
-                    return
-                self.send_json(self.state.iptv.records(name) if self.state.iptv is not None else {"items": []})
             elif route == "/api/settings":
                 self.require_admin_auth()
                 query = parse_qs(urlparse(self.path).query)
@@ -7133,13 +6980,6 @@ class PanelHandler(BaseHTTPRequestHandler):
             elif route == "/api/session/pairing-code":
                 payload = self.read_json()
                 self.send_json(self.state.request_pairing_code(payload.get("phone_number")), HTTPStatus.OK)
-            elif route == "/api/iptv/check":
-                self.require_csrf()
-                query = parse_qs(urlparse(self.path).query)
-                self.require_waha_session(query.get("session", [DEFAULT_SESSION_NAME])[0])
-                if self.state.iptv is None:
-                    raise ValueError("IPTV 功能需要面板数据加密配置")
-                self.send_json(self.state.iptv.check())
             elif route == "/api/settings":
                 query = parse_qs(urlparse(self.path).query)
                 self.send_json(self.state.save_settings(self.read_json(), query.get("session", [DEFAULT_SESSION_NAME])[0]), HTTPStatus.OK)

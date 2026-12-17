@@ -881,7 +881,7 @@ class WebhookArchiveTests(UpgradeTestCase):
         self.assertNotIn("购买意向", labels["system"])
 
     def test_automated_send_accepts_legacy_stable_follow_up_request_ids(self):
-        request_id = "iptv-manual-follow-up:card-1"
+        request_id = "legacy-follow-up:case-1"
         first = self.state.chat.send_automated_text(
             "default", "chat-1@c.us", "自动跟进", request_id
         )
