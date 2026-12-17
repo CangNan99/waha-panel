@@ -370,6 +370,16 @@ test('visual redesign keeps Bento overrides isolated to the page templates', () 
   assert.match(chatSource, /Bento visual system: chat workspace/);
 });
 
+test('session cards expose unread state and cross-account account switching', () => {
+  assert.match(appSource, /unread/);
+  assert.match(appSource, /unread_count/);
+  assert.match(appSource, /unread_chats/);
+  assert.match(chatSource, /sessionSelect/);
+  assert.match(chatSource, /sessionUnread|unread_count/);
+  assert.ok(chatSource.includes('/api/events?after='));
+  assert.match(chatSource, /syncSessionLinks/);
+});
+
 test('QR reveal and pairing states are explicit and resource-safe', () => {
   assert.match(appSource, /setQrState\('loading'/);
   assert.match(appSource, /setQrState\('ready'/);

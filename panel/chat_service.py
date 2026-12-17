@@ -112,6 +112,8 @@ class ChatEventBroker:
         self._condition = threading.Condition()
         self._sequences = defaultdict(int)
         self._events = defaultdict(lambda: deque(maxlen=self.max_events))
+        self._global_sequence = 0
+        self._global_events = deque(maxlen=self.max_events * 4)
 
     def publish(self, session, event):
         name = _session_name(session)
@@ -120,10 +122,14 @@ class ChatEventBroker:
         with self._condition:
             self._sequences[name] += 1
             event_id = self._sequences[name]
+            self._global_sequence += 1
             safe = dict(event)
+            safe.setdefault("session", name)
             safe["event_id"] = event_id
+            safe["global_event_id"] = self._global_sequence
             safe.setdefault("published_at", int(self.clock()))
             self._events[name].append(safe)
+            self._global_events.append(safe)
             self._condition.notify_all()
             return event_id
 
@@ -140,6 +146,26 @@ class ChatEventBroker:
                 self._condition.wait(wait_seconds)
                 available = [item for item in self._events[name] if item["event_id"] > after_id]
             latest = self._sequences[name]
+            return latest, [dict(item) for item in available]
+
+    def wait_all(self, after=0, timeout=25):
+        after_id = int(after or 0)
+        wait_seconds = max(0.0, min(float(timeout or 0), 25.0))
+        with self._condition:
+            latest = self._global_sequence
+            if after_id < 0 or after_id > latest:
+                return latest, []
+            available = [
+                item for item in self._global_events
+                if item["global_event_id"] > after_id
+            ]
+            if not available and wait_seconds:
+                self._condition.wait(wait_seconds)
+                available = [
+                    item for item in self._global_events
+                    if item["global_event_id"] > after_id
+                ]
+            latest = self._global_sequence
             return latest, [dict(item) for item in available]
 
 
@@ -432,6 +458,28 @@ class ChatService:
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             inserted = self._insert_incoming(connection, [row])
         return bool(inserted)
+
+    def session_unread_summary(self, session):
+        name = _session_name(session)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='chat_incoming_messages'"
+            ).fetchone()
+            if table is None:
+                return {"unread_count": 0, "unread_chats": 0, "last_incoming_at": 0}
+            row = connection.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT chat_key_hmac), "
+                "COALESCE(MAX(message_timestamp), 0) "
+                "FROM chat_incoming_messages "
+                "WHERE session_name=? AND is_unread=1",
+                (name,),
+            ).fetchone()
+        return {
+            "unread_count": int(row[0] or 0),
+            "unread_chats": int(row[1] or 0),
+            "last_incoming_at": int(row[2] or 0),
+        }
 
     def _sync_incoming(self, session):
         """Recover recent messages when a WAHA callback has been missed."""

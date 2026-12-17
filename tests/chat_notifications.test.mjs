@@ -182,3 +182,10 @@ test('only an actually loaded, visible conversation at the latest position sends
   await box.loadMessages();
   assert.deepEqual(acknowledged, [{chat_ref: 'chat-1', read_through: 13}]);
 });
+
+test('cross-account event alerts preserve the current chat and identify the source session', () => {
+  assert.match(source, /globalEventSource/);
+  assert.match(source, /other account|其他账号|sessionUnread|unread_count/);
+  assert.match(source, new RegExp('globalEventSource[\\s\\S]*api/events\\?after='));
+  assert.match(source, /function switchSession/);
+});

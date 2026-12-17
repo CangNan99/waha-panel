@@ -1217,7 +1217,7 @@ class PanelState:
         self.product_match = ProductMatchService()
         self._admin_db_auth = as_bool(os.environ.get("PANEL_ADMIN_DB_AUTH", "0"))
         self._update_service = UpdateService(
-            current_panel=os.environ.get("PANEL_VERSION", "1.0.30"),
+            current_panel=os.environ.get("PANEL_VERSION", "1.0.31"),
             current_waha=os.environ.get("WAHA_IMAGE_TAG", "latest-2026.9.1"),
         )
         self.sleep_fn = sleep_fn or time.sleep
@@ -4101,6 +4101,11 @@ class PanelState:
         remote = session_record(remote_sessions, name)
         state = session_state_for(remote_sessions, name)
         settings = self.settings_payload(name)
+        unread = (
+            self.chat.session_unread_summary(name)
+            if self.chat is not None
+            else {"unread_count": 0, "unread_chats": 0, "last_incoming_at": 0}
+        )
         return {
             "name": name,
             "session_name": name,
@@ -4112,6 +4117,7 @@ class PanelState:
             "created_at": metadata["created_at"],
             "updated_at": metadata["updated_at"],
             "avatar_url": f"/api/sessions/{quote(name, safe='')}/avatar",
+            "unread": unread,
             "auto_reply": {
                 "enabled": settings["auto_reply_enabled"],
                 "all_day": settings["auto_reply_all_day"],
@@ -4695,6 +4701,7 @@ def multi_session_html_page():
     .sidebar, .card { background:var(--surface); border:1px solid var(--line); border-radius:18px; box-shadow:var(--shadow); }
     .sidebar { align-self:start; overflow:hidden; position:sticky; top:96px; } .side-head { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:18px; border-bottom:1px solid var(--line); } .side-title { font-size:16px; font-weight:760; } .side-count { color:var(--muted); font-size:12px; margin-top:2px; }
     .session-list { padding:8px; max-height:calc(100dvh - 190px); overflow:auto; } .session-item { width:100%; display:block; text-align:left; border:1px solid transparent; border-radius:13px; padding:13px 12px; margin:2px 0; background:transparent; min-height:76px; } .session-item:hover { background:var(--surface-soft); border-color:var(--line); } .session-item.selected { background:var(--accent-soft); border-color:color-mix(in srgb,var(--accent) 28%,transparent); } .session-name-row { display:flex; align-items:center; justify-content:space-between; gap:8px; } .session-display { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:720; } .session-tech { color:var(--muted); font:11px ui-monospace,SFMono-Regular,Consolas,monospace; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .session-meta { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:9px; color:var(--muted); font-size:12px; } .mini-status { display:inline-flex; align-items:center; gap:5px; font-weight:700; } .mini-status.good { color:var(--good); } .mini-status.warn { color:var(--warn); } .mini-status.bad { color:var(--bad); } .mini-status .service-dot { width:6px; height:6px; }
+    .session-unread { display:none; min-width:22px; height:22px; align-items:center; justify-content:center; padding:0 6px; border-radius:999px; background:var(--accent); color:#fff; font-size:11px; font-weight:800; box-shadow:0 0 0 3px var(--surface); } .session-unread.visible { display:inline-flex; } .session-name-row .mini-status { margin-left:auto; }
     .main { min-width:0; } .hero { display:flex; justify-content:space-between; align-items:flex-start; gap:18px; margin:2px 0 20px; } .eyebrow { color:var(--accent); font:700 11px ui-monospace,SFMono-Regular,Consolas,monospace; letter-spacing:.08em; } h1 { margin:7px 0 5px; font-size:clamp(27px,4vw,42px); line-height:1.08; letter-spacing:-.04em; } .hero p { margin:0; color:var(--muted); } .hero-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
     .status-banner { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:var(--surface); margin-bottom:14px; } .status-copy { min-width:0; } .status-label { color:var(--muted); font-size:12px; } .status-value { margin-top:2px; font-size:18px; font-weight:760; } .status-note { color:var(--muted); font-size:12px; margin-top:2px; overflow-wrap:anywhere; } .status-badge { display:inline-flex; align-items:center; gap:7px; padding:7px 11px; border-radius:999px; font-size:13px; font-weight:750; white-space:nowrap; } .status-badge.good { color:var(--good); background:var(--good-soft); } .status-badge.warn { color:var(--warn); background:var(--warn-soft); } .status-badge.bad { color:var(--bad); background:var(--bad-soft); }
     .detail-grid { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr); gap:14px; } .card { padding:20px; } .card + .card { margin-top:14px; } .card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; margin-bottom:17px; } .card-title { font-size:17px; font-weight:760; letter-spacing:-.015em; } .card-note { color:var(--muted); font-size:12px; margin-top:3px; }
@@ -4837,7 +4844,17 @@ def multi_session_html_page():
      function initials(value) { const text = String(value || 'W').trim(); return Array.from(text)[0]?.toUpperCase() || 'W'; }
      function renderIdentityAvatar(item) { const node = $('identityAvatar'); const rawUrl = String(item?.avatar_url || ''); const avatarUrl = rawUrl.startsWith('/api/sessions/') ? rawUrl : ''; const fallback = initials(item?.display_name || item?.name); const currentImage = node.querySelector('img'); const sameUrl = node.dataset.avatarUrl === avatarUrl; const sameFallback = node.dataset.avatarFallback === fallback; if (sameUrl && sameFallback && ((avatarUrl && (currentImage || node.dataset.avatarFailed === '1')) || (!avatarUrl && !currentImage))) return; if (!sameUrl) node.dataset.avatarFailed = ''; node.dataset.avatarUrl = avatarUrl; node.dataset.avatarFallback = fallback; if (!avatarUrl || node.dataset.avatarFailed === '1') { node.replaceChildren(); node.textContent = fallback; return; } if (currentImage?.dataset.avatarUrl === avatarUrl) return; const image = document.createElement('img'); image.alt = ''; image.loading = 'lazy'; image.decoding = 'async'; image.dataset.avatarUrl = avatarUrl; image.src = avatarUrl; image.addEventListener('error', () => { if (node.dataset.avatarUrl !== avatarUrl) return; node.dataset.avatarFailed = '1'; node.replaceChildren(); node.textContent = fallback; }); node.replaceChildren(image); }
     function currentItem() { return (statusData?.sessions || []).find(item => item.name === selected) || null; }
-    function renderSessions() { const items = statusData?.sessions || []; $('sessionCount').textContent = `${items.length} 个会话`; const list = $('sessionList'); const markup = items.length ? items.map(item => `<button class="session-item ${item.name === selected ? 'selected' : ''}" data-session="${esc(item.name)}" type="button"><div class="session-avatar" aria-hidden="true">${esc(initials(item.display_name || item.name))}</div><div class="session-body"><div class="session-name-row"><span class="session-display">${esc(item.display_name || item.name)}</span><span class="mini-status ${stateTone(item.state)}"><span class="service-dot"></span>${esc(stateText(item.state))}</span></div><div class="session-tech">${esc(item.name)}</div><div class="session-meta"><span>${item.auto_reply?.all_day ? '全时段自动回复' : item.auto_reply?.enabled ? '按时段自动回复' : '自动回复关闭'}</span><span>${item.auto_reply?.ai_configured ? 'AI 已配置' : 'AI 未配置'}</span></div></div><svg class="icon" aria-hidden="true"><use href="#ui-chevron"/></svg></button>`).join('') : '<div class="empty">WAHA 尚未返回会话。</div>'; if (list.innerHTML !== markup) list.innerHTML = markup; }
+    function renderSessions() {
+      const items = statusData?.sessions || [];
+      const unreadTotal = items.reduce((sum, item) => sum + Number(item.unread?.unread_count || 0), 0);
+      $('sessionCount').textContent = unreadTotal ? `${items.length} 个会话 · ${unreadTotal} 条未读` : `${items.length} 个会话`;
+      const list = $('sessionList'); const markup = items.length ? items.map(item => {
+        const unread = Number(item.unread?.unread_count || 0);
+        const unreadLabel = unread > 99 ? '99+' : String(unread);
+        return `<button class="session-item ${item.name === selected ? 'selected' : ''}" data-session="${esc(item.name)}" type="button"><div class="session-avatar" aria-hidden="true">${esc(initials(item.display_name || item.name))}</div><div class="session-body"><div class="session-name-row"><span class="session-display">${esc(item.display_name || item.name)}</span><span class="mini-status ${stateTone(item.state)}"><span class="service-dot"></span>${esc(stateText(item.state))}</span><span class="session-unread${unread ? ' visible' : ''}" aria-label="${unread ? unread + ' 条未读消息' : ''}">${unreadLabel}</span></div><div class="session-tech">${esc(item.name)}</div><div class="session-meta"><span>${item.auto_reply?.all_day ? '全时段自动回复' : item.auto_reply?.enabled ? '按时段自动回复' : '自动回复关闭'}</span><span>${item.auto_reply?.ai_configured ? 'AI 已配置' : 'AI 未配置'}</span></div></div><svg class="icon" aria-hidden="true"><use href="#ui-chevron"/></svg></button>`;
+      }).join('') : '<div class="empty">WAHA 尚未返回会话。</div>';
+      if (list.innerHTML !== markup) list.innerHTML = markup;
+    }
     $('sessionList').addEventListener('click', event => { const button = event.target.closest('button[data-session]'); if (button && $('sessionList').contains(button)) selectSession(button.dataset.session); });
      function syncConnectionPresentation() { const item = currentItem(); const connected = ['WORKING','CONNECTED'].includes(item?.state); if (connected) { qrRequestGeneration += 1; releaseQrObjectUrl(); $('qrImageLayer').replaceChildren(); setQrState('connected', '已连接，无需二维码', '当前会话已连接；停止后可重新扫码。'); $('qrButton').disabled = true; return; } if ($('qrWrap').dataset.state === 'connected') setQrState('idle', '二维码待刷新', '点击“刷新二维码”获取当前会话的登录二维码。'); $('qrButton').disabled = $('qrWrap').dataset.state === 'loading'; }
      function renderDetail() { const item = currentItem(); if (!item) { $('pageTitle').textContent = '没有可用会话'; $('pageSubtitle').textContent = '请先新建或让 WAHA 返回一个会话。'; $('deleteButton').disabled = true; syncConnectionPresentation(); return; } $('pageTitle').textContent = item.display_name || item.name; $('pageSubtitle').textContent = '独立管理连接状态、二维码、聊天、日志和自动回复。'; $('currentSessionLabel').textContent = item.display_name || item.name; $('currentSessionTech').textContent = item.name; $('identityName').textContent = item.display_name || item.name; $('identityTech').textContent = 'WAHA / ' + item.name; renderIdentityAvatar(item); badge($('currentBadge'), item.state); badge($('identityBadge'), item.state); $('autoReplySummary').textContent = item.auto_reply?.all_day ? '全时段开启' : item.auto_reply?.enabled ? '按时段开启' : '已关闭'; $('aiSummary').textContent = item.auto_reply?.ai_configured ? '已配置（密钥隐藏）' : '未配置，自动回复不可用'; $('remoteStateSummary').textContent = stateText(item.state); $('updatedSummary').textContent = formatTime(item.updated_at); $('chatLink').href = '/sessions/' + encodeURIComponent(item.name) + '/chats'; $('settingsLink').href = '/settings?session=' + encodeURIComponent(item.name); $('startButton').disabled = ['WORKING','CONNECTED','STARTING','AUTHENTICATING','SCAN_QR_CODE'].includes(item.state); $('stopButton').disabled = item.state === 'STOPPED' || item.state === 'NOT_CREATED'; $('restartButton').disabled = item.state === 'NOT_CREATED'; $('deleteButton').disabled = (statusData?.sessions || []).length <= 1; syncConnectionPresentation(); }
@@ -5345,6 +5362,37 @@ class PanelHandler(BaseHTTPRequestHandler):
             return True
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return False
+
+    def send_global_events(self):
+        self.require_admin_auth()
+        chat = self.require_chat_service()
+        query = parse_qs(urlparse(self.path).query)
+        after = self.headers.get("Last-Event-ID") or query.get("after", ["0"])[0]
+        timeout = query.get("timeout", ["25"])[0]
+        latest, events = chat.broker.wait_all(
+            int(after or 0), min(25, max(0, float(timeout)))
+        )
+        chunks = []
+        for item in events:
+            chunks.append(
+                f"id: {item['global_event_id']}\nevent: message\ndata: "
+                + json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                + "\n\n"
+            )
+        if not chunks:
+            chunks.append(
+                f"id: {latest}\nevent: heartbeat\ndata: "
+                + json.dumps({"global_event_id": latest}, separators=(",", ":"))
+                + "\n\n"
+            )
+        body = "".join(chunks).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.write_event_stream_body(body)
 
     def send_chat_get(self, route):
         self.require_admin_auth()
@@ -6796,6 +6844,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self.send_json({"csrf_token": self.state.csrf_token})
             elif route.startswith("/api/chat/sessions/"):
                 self.send_chat_get(route)
+            elif route == "/api/events":
+                self.send_global_events()
             elif route == "/api/admin/users" or route.startswith("/api/admin/users/"):
                 self.send_admin_users_get(route)
             elif route == "/api/updates/check":
